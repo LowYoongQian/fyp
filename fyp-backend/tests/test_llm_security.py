@@ -264,3 +264,19 @@ def test_exact_student_code_wins_over_partial_name_matching():
             return _Rows(students)
 
     assert resolve_student(StudentDb(), ["course-1"], hint="ST1000001").student.id == "2"
+
+
+def test_ai_trace_records_reach_the_log_under_a_production_startup():
+    """Production defect (2026-12-01): ai_trace INFO records were dropped because nothing configured that logger, so a
+    failed planner call left no trace in Azure. A fresh interpreter without pytest's logging must print the record."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = ("from domain.ai_trace import Trace\n"
+            "t = Trace('00000000-0000-4000-8000-000000000001')\n"
+            "t.set(error_category='provider_error', http_status=503, provider_exception='ConnectError')\n"
+            "t.emit()\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=60)
+    logged = out.stdout + out.stderr
+    assert '"request_id":"00000000-0000-4000-8000-000000000001"' in logged and '"provider_exception":"ConnectError"' in logged, logged
+

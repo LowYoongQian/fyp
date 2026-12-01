@@ -14,11 +14,19 @@ from contextlib import contextmanager
 from sqlalchemy.engine import make_url
 
 logger = logging.getLogger("ai_trace")
+# Nothing else configures this logger in production (uvicorn only sets up its own), so INFO records were dropped and
+# a failed request left no trace in the container log. Only the allowlisted JSON line below is ever written here.
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
 
 ALLOWED = frozenset({
     "request_id", "route", "model", "intent", "validation", "mask_outcome", "context_outcome", "auth_outcome",
     "db_outcome", "format_outcome", "budget_outcome", "external_calls", "http_status", "error_category",
     "tokens_in", "tokens_out", "row_count", "persisted", "temporary",
+    "provider_exception",  # the class name only (e.g. ConnectError) of what made a planner call fail; never its text
 })
 DEBUG_ONLY = frozenset({"debug_masked_question", "debug_validation_errors", "debug_error"})
 ERROR_CATEGORIES = frozenset({

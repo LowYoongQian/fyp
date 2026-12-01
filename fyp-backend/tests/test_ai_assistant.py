@@ -326,6 +326,22 @@ def test_provider_failure_is_not_retried_and_not_saved(pg, world, llm_mock, erro
     assert len(llm_mock.calls) == 1 and pg[0].query(AIChatMessage).count() == 0
 
 
+def test_a_provider_failure_records_its_exception_class_but_no_secret(pg, world, llm_mock, caplog):
+    """The trace names the failing exception class (e.g. a connection error), never the key, prompt or question."""
+    import httpx
+    try:
+        raise PlannerError("provider_error") from httpx.ConnectError("connection failed for sk-or-secret-value")
+    except PlannerError as error:
+        llm_mock.script.append(error)
+    with caplog.at_level(logging.INFO, logger="ai_trace"):
+        response = ask(pg, "L", "how is my class doing lately")
+    record = json.loads([r.getMessage() for r in caplog.records if r.name == "ai_trace"][-1])
+    assert response["answer"] == "Apologies, service interrupted." and record["error_category"] == "provider_error"
+    assert record["provider_exception"] == "ConnectError"
+    logged = json.dumps(record)
+    assert "sk-or" not in logged and "how is my class" not in logged
+
+
 # --- Round 4 regression tests: the rule fast path only takes questions it fully understands (owner, 2026-11-30) ---
 @pytest.mark.parametrize("question", [
     "top three attenders in CS101",                     # a number word the rules would drop

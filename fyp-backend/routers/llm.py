@@ -438,6 +438,8 @@ async def _plan(db: Session, scope: Scope, question: str, user: User, trace: Tra
             with trace.stage("llm"):
                 completion = await planner.complete(SYSTEM_PROMPT, planner_prompt(masked.text, scope.courses))
         except PlannerError as exc:
+            if exc.__cause__ is not None:
+                trace.set(provider_exception=type(exc.__cause__).__name__)  # class name only, never the message
             raise _Failure(exc.category, _INTERRUPTED_REPLY, exc.status) from exc
         trace.set(tokens_in=completion.tokens_in, tokens_out=completion.tokens_out, http_status=200)
         raw = completion.text
