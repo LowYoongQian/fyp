@@ -280,6 +280,24 @@ async def _face_enrolment_expiry_loop():
         await asyncio.sleep(60)
 
 
+async def _ai_chat_retention_loop():
+    """Saved AI chats are kept for their semester only (BR-08.3): delete the ended ones hourly."""
+    from routers.llm import purge_expired_chats
+
+    def purge():
+        with SessionLocal() as db:
+            return purge_expired_chats(db)
+
+    while True:
+        try:
+            deleted = await asyncio.to_thread(purge)
+            if deleted:
+                logger.info("Deleted %d AI chats whose semester has ended", deleted)
+        except Exception as error:
+            logger.warning("AI chat retention cleanup failed (%s)", type(error).__name__)
+        await asyncio.sleep(3600)
+
+
 def _ping_pool():
     # Held open at the same time on purpose: one connection at a time would only ever
     # refresh the same pooled connection, leaving the rest to go stale. The admin pages
@@ -379,6 +397,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(_keep_pool_warm()),
         asyncio.create_task(_class_lifecycle_loop()),
         asyncio.create_task(_face_enrolment_expiry_loop()),
+        asyncio.create_task(_ai_chat_retention_loop()),
         asyncio.create_task(listen_for_commits(_clear_server_response_cache)),
         asyncio.create_task(push_loop()),
     ]
@@ -427,6 +446,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # The AI Assistant's correlation id, so the web client can show it with an error.
+    expose_headers=["X-Request-ID"],
 )
 
 # Register routers

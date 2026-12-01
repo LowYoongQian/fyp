@@ -9,7 +9,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from db.database import get_db
-from db.models import User
+from db.models import Lecturer, User
 
 # Configurations
 SECRET_KEY  = os.getenv("JWT_SECRET_KEY")
@@ -71,6 +71,13 @@ def get_current_user(
 def require_lecturer(current_user: User = Depends(get_current_user)) -> User:
     if current_user.role not in ("lecturer", "admin"):
         raise HTTPException(status_code=403, detail="Lecturer or Admin permission required")
+    return current_user
+
+# Teaching staff only: a lecturer account with its staff profile. Tutor and Practical are teaching assignments of
+# such accounts, so they pass; administrators do not (the AI Assistant is a teaching tool, BR-02).
+def require_teaching_staff(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+    if current_user.role != "lecturer" or not db.query(Lecturer.id).filter(Lecturer.user_id == current_user.id).first():
+        raise HTTPException(status_code=403, detail="Teaching staff permission required")
     return current_user
 
 # Role validation dependency: Student

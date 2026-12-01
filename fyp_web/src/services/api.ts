@@ -6,8 +6,13 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8003
 export type RecordPage<T> = { items: T[]; total: number; page: number; per_page: number; stats: Record<string, number>; focus?: { id: string; found: boolean } };
 export type RecordPageQuery = { page: number; per_page: number; search?: string; status?: string; category?: string; submitted_from?: string; submitted_to?: string; focus_id?: string };
 /** One assistant reply. steps: what the server did for it (shown under "Thinking"); never stored with the chat. */
+/** A structured answer: rows are already limited and scoped by the server; total is the count before the limit. */
+export type AnswerTable = { columns: Array<{ key: string; label: string }>; rows: Array<Array<string | number | null>>;
+  total: number; truncated: boolean; sort?: string | null };
+export type AnswerScope = { semester?: string | null; courses: string[]; groups: string[] };
 export type NaturalAnswer = { answer: string; success: boolean; row_count: number; session_id?: string | null;
-  context_state?: Record<string, string | null>; suggestions?: string[]; steps?: string[] };
+  suggestions?: string[]; steps?: string[];
+  request_id?: string | null; table?: AnswerTable | null; scope?: AnswerScope | null };
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
@@ -716,18 +721,18 @@ export const apiService = {
   },
 
   /** With onStep, the server streams one JSON line per real step and then the answer; a server that only answers with JSON still works. */
+  /** Every question is answered on its own: no earlier turns or context are sent. */
   queryNatural: async (question: string, sessionId?: string, options?: {
-    temporary?: boolean; messages?: Array<{ role: 'user' | 'assistant'; content: string }>;
-    context_state?: Record<string, string | null>; signal?: AbortSignal; onStep?: (step: string) => void;
+    temporary?: boolean; signal?: AbortSignal; onStep?: (step: string) => void;
   }): Promise<NaturalAnswer> => {
     const path = options?.temporary ? '/query/temporary' : '/query/natural';
     const body = {
       question,
       session_id: sessionId || null,
-      ...(options?.temporary ? { temporary: true, messages: options.messages || [], context_state: options.context_state || {} } : {}),
+      ...(options?.temporary ? { temporary: true } : {}),
     };
     if (!options?.onStep) return (await api.post(path, body, { signal: options?.signal })).data;
-    let read = 0, final: NaturalAnswer | null = null, failure: { status?: number; detail?: string } | null = null;
+    let read = 0, final: NaturalAnswer | null = null, failure: { status?: number; detail?: string; request_id?: string } | null = null;
     const consume = (text: string, all: boolean) => {
       const end = all ? text.length : text.lastIndexOf('\n') + 1;
       for (const line of text.slice(read, end).split('\n')) {
@@ -752,8 +757,8 @@ export const apiService = {
     if (typeof response.data !== 'string') return response.data;
     consume(response.data, true);
     if (failure) {
-      const { status, detail } = failure as { status?: number; detail?: string };
-      throw Object.assign(new Error(detail || 'The AI Assistant is temporarily unavailable.'), { response: { status, data: { detail } } });
+      const { status, detail, request_id } = failure as { status?: number; detail?: string; request_id?: string };
+      throw Object.assign(new Error(detail || 'The AI Assistant is temporarily unavailable.'), { requestId: request_id, response: { status, data: { detail } } });
     }
     if (!final) throw new Error('The answer was cut off. Please try again.');
     return final;
@@ -764,9 +769,13 @@ export const apiService = {
     has_more: boolean; next_cursor: string | null;
   }> => (await api.get('/query/sessions', { params: { before, limit: 20 } })).data,
 
+  /** Permanently deletes one of the caller's own saved chats (the server refuses anyone else's). */
+  deleteNaturalSession: async (sessionId: string): Promise<void> => { await api.delete(`/query/sessions/${sessionId}`); },
+
   getNaturalHistory: async (options?: { before?: string; sessionId?: string; limit?: number }): Promise<{
     session_id: string | null;
-    messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; created_at: string }>;
+    messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; created_at: string;
+      payload?: { table?: AnswerTable | null; scope?: AnswerScope | null } | null }>;
     has_more: boolean;
     next_cursor: string | null;
     /** What the chat's last answer showed (newest page only); null when no state was ever stored, which is not the same as an empty list. */

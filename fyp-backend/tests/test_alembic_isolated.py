@@ -156,3 +156,32 @@ def test_historical_allocator_rejects_overlaps_but_allows_touching_and_independe
     with engine.connect() as conn:
         after=conn.execute(text('SELECT id,class_group,day,start,"end",room FROM class_meetings WHERE role=\'Tutor\' ORDER BY class_group')).mappings().all()
         assert before==after, 'Repeating upgrade must not duplicate or reallocate historical groups'
+
+
+def test_ai_chat_scope_migration_keeps_existing_chats_and_embeddings_and_is_reversible(migration_db):
+    """f3a9c2d1e7b4 adds nullable scope/retention/payload columns only: older chats and their embeddings survive
+    (and are then hidden by the assistant because they have no scope keys), and the revision downgrades cleanly."""
+    engine, url = migration_db
+    migrate(url, 'upgrade', 'e65f4d09a321')
+    ids = {name: str(uuid4()) for name in ('user', 'session', 'message')}
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO users(id,email,password_hash,role) VALUES (:user,'ai-legacy@test.invalid','unused','lecturer')"), ids)
+        conn.execute(text("INSERT INTO ai_chat_sessions(id,user_id) VALUES (:session,:user)"), ids)
+        conn.execute(text("INSERT INTO ai_chat_messages(id,session_id,role,content,embedding) VALUES "
+                          "(:message,:session,'user','SYNTHETIC LEGACY QUESTION',CAST(:vector AS extensions.halfvec))"),
+                     {**ids, 'vector': '[' + ','.join(['0.5'] * 2048) + ']'})
+    migrate(url, 'upgrade', 'head')
+    migrate(url, 'upgrade', 'head')
+    with engine.connect() as conn:
+        columns = {(c['name']): c for table in ('ai_chat_sessions', 'ai_chat_messages') for c in inspect(conn).get_columns(table)}
+        assert all(columns[name]['nullable'] for name in ('scope_keys', 'expires_on', 'payload'))
+        assert 'ix_ai_chat_sessions_expires_on' in {i['name'] for i in inspect(conn).get_indexes('ai_chat_sessions')}
+        row = conn.execute(text("SELECT s.scope_keys, s.expires_on, m.payload, m.content, m.embedding IS NOT NULL AS has_embedding "
+                                "FROM ai_chat_sessions s JOIN ai_chat_messages m ON m.session_id=s.id WHERE s.id=:session"), ids).mappings().one()
+        assert (row['scope_keys'], row['expires_on'], row['payload']) == (None, None, None)
+        assert row['content'] == 'SYNTHETIC LEGACY QUESTION' and row['has_embedding']
+    migrate(url, 'downgrade', 'e65f4d09a321')
+    with engine.connect() as conn:
+        assert 'scope_keys' not in {c['name'] for c in inspect(conn).get_columns('ai_chat_sessions')}
+        assert conn.scalar(text('SELECT count(*) FROM ai_chat_messages WHERE id=:message'), ids) == 1
+    migrate(url, 'upgrade', 'head')

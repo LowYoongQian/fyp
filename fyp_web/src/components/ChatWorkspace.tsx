@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Check, History, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Plus, Settings, Shield, X } from 'lucide-react';
+import { Check, History, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Plus, Settings, Shield, Trash2, X } from 'lucide-react';
 import { apiService } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { usePetPreferences } from '../hooks/usePetPreferences';
@@ -74,6 +74,17 @@ export function ChatWorkspace({ renderThread }: {
     } catch { if (mounted.current) setNotice('Saved chats could not be loaded. Open Saved chats again to retry.'); }
     finally { historyBusyRef.current = false; if (mounted.current) setHistoryBusy(false); }
   };
+  const remove = async (row: SavedChat) => {
+    if (!window.confirm(`Delete "${row.title}"? This permanently removes the saved chat and cannot be undone.`)) return;
+    try {
+      await apiService.deleteNaturalSession(row.id);
+      if (!mounted.current) return;
+      setSaved(current => current.filter(item => item.id !== row.id));
+      const open = tabs.find(tab => tab.sessionId === row.id);
+      if (open) close(open);
+      setNotice('Saved chat deleted.');
+    } catch { if (mounted.current) setNotice('The chat could not be deleted. Please try again.'); }
+  };
   // The menu is portaled out of the sidebar, so Tab would not reach it: move focus to its switch as it opens (its panel is placed before this runs).
   useLayoutEffect(() => {
     if (settingsOpen) document.querySelector<HTMLElement>('[data-floating-panel] [role="switch"]')?.focus();
@@ -94,12 +105,17 @@ export function ChatWorkspace({ renderThread }: {
           <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">Saved conversations</p>
           {historyBusy && <p role="status" className="p-3 text-xs text-slate-500">Loading saved chats…</p>}
           {!historyBusy && !saved.length && <p className="p-3 text-xs text-slate-500">No saved conversations yet.</p>}
-          {saved.map(row => <button key={row.id} title={row.title} className="flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left text-xs hover:bg-slate-200/70 dark:hover:bg-slate-800" onClick={() => {
-            const existing = tabs.find(tab => tab.sessionId === row.id);
-            if (existing) { setActiveId(existing.id); setHistoryOpen(false); }
-            else add({ ...newTab(), title: row.title, sessionId: row.id });
-            if (!window.matchMedia('(min-width: 1024px)').matches) setSidebarExpanded(false);
-          }}><MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-slate-400" /><span className="truncate">{row.title}</span></button>)}
+          {saved.map(row => <div key={row.id} className="group flex items-center rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800">
+            <button title={row.title} className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-left text-xs" onClick={() => {
+              const existing = tabs.find(tab => tab.sessionId === row.id);
+              if (existing) { setActiveId(existing.id); setHistoryOpen(false); }
+              else add({ ...newTab(), title: row.title, sessionId: row.id });
+              if (!window.matchMedia('(min-width: 1024px)').matches) setSidebarExpanded(false);
+            }}><MessageSquarePlus className="h-3.5 w-3.5 shrink-0 text-slate-400" /><span className="truncate">{row.title}</span></button>
+            <button aria-label={`Delete saved chat ${row.title}`} title="Delete saved chat" className="mr-1 rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-500" onClick={() => void remove(row)}>
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>)}
           {cursor && <button className="w-full rounded-lg p-3 text-xs font-semibold text-brand-blue hover:bg-blue-50" disabled={historyBusy} onClick={() => void loadSaved(true)}>Load more saved chats</button>}
         </div>}
         <div className="mt-auto shrink-0 border-t border-slate-200 pt-3 dark:border-slate-800">

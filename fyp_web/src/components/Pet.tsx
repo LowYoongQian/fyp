@@ -40,7 +40,6 @@ const PANEL_WIDTH = 300;
 const PANEL_MAX_HEIGHT = 260;
 const PANEL_MIN_HEIGHT = 96;
 const LAUNCHER_WIDTH = 148;
-const QUICK_CHAT_TURNS = 16;  // the same bound the full temporary chat sends
 
 type Position = { x: number; y: number };
 type Bounds = { left: number; top: number; right: number; bottom: number };
@@ -130,8 +129,6 @@ const PetBody: React.FC<{ pet: PetId; userId: string; account: PetOffset | null;
   const [chat, setChat] = useState<ChatView>('closed');
   const [draft, setDraft] = useState('');
   const [reply, setReply] = useState<Reply | null>(null);
-  const turnsRef = useRef<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
-  const contextRef = useRef<Record<string, string | null>>({});
   const requestRef = useRef<{ id: number; controller: AbortController } | null>(null);
   const requestIdRef = useRef(0);
 
@@ -331,11 +328,9 @@ const PetBody: React.FC<{ pet: PetId; userId: string; account: PetOffset | null;
     requestRef.current = { id, controller };
     setReply({ status: 'pending', question: text });
     try {
-      const response = await apiService.queryNatural(text, undefined, { temporary: true, signal: controller.signal, context_state: contextRef.current, messages: turnsRef.current.slice(-QUICK_CHAT_TURNS) });
+      const response = await apiService.queryNatural(text, undefined, { temporary: true, signal: controller.signal });
       if (requestRef.current?.id !== id) return;   // an older question must not overwrite a newer one
       const answer = typeof response?.answer === 'string' && response.answer.trim() ? response.answer : 'No answer was returned. Try asking another way.';
-      turnsRef.current = [...turnsRef.current, { role: 'user' as const, content: text.slice(0, 2000) }, { role: 'assistant' as const, content: answer.slice(0, 2000) }].slice(-QUICK_CHAT_TURNS);
-      contextRef.current = response?.context_state || {};
       setReply({ status: 'answer', question: text, text: answer });
       setDraft(current => (current.trim() === text ? '' : current));
     } catch (error) {

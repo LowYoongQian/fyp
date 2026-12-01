@@ -3,7 +3,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from sqlalchemy import and_, or_
 
-from db.models import ClassMeeting, Enrolment, Lecturer, TeachingRuleVersion
+from db.models import ClassMeeting, ClassSession, Enrolment, Lecturer, TeachingRuleVersion
 from domain.timetable_access import teaching_course_ids
 from utils.db_helpers import require_own_profile
 from utils.timeutil import campus_now
@@ -36,6 +36,27 @@ def teaching_group_filter(db, lecturer_id):
         _active_meeting(db),
         or_(ClassMeeting.role == "Lecture", ClassMeeting.class_group == Enrolment.class_group),
     ).correlate(Enrolment).exists()
+
+
+def teaching_session_filter(db, lecturer_id):
+    """Which class sessions a lecturer may see: every session of a course they Lecture, and in other courses only
+    their own groups' sessions and the whole-course ("All") ones. Who attended an "All" session is still limited by
+    teaching_group_filter."""
+    return db.query(ClassMeeting.id).filter(
+        ClassMeeting.lecturer_id == lecturer_id,
+        ClassMeeting.course_id == ClassSession.course_id,
+        _active_meeting(db),
+        or_(ClassMeeting.role == "Lecture", ClassMeeting.class_group == ClassSession.class_group,
+            ClassSession.class_group == "All"),
+    ).correlate(ClassSession).exists()
+
+
+def teaching_assignments(db, lecturer_id, course_ids):
+    """(course_id, role, class_group) of the lecturer's active meetings in these courses."""
+    if not course_ids:
+        return []
+    return db.query(ClassMeeting.course_id, ClassMeeting.role, ClassMeeting.class_group).filter(
+        ClassMeeting.lecturer_id == lecturer_id, ClassMeeting.course_id.in_(list(course_ids)), _active_meeting(db)).all()
 
 
 def teaches_group(db, lecturer_id, course_id, group):

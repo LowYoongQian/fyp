@@ -85,34 +85,17 @@ class LoginChallengeResponse(BaseModel):
     expires_in: int = 300
 
 # LLM Chatbot Schemas
-class TemporaryChatTurn(BaseModel):
-    role: Literal['user', 'assistant']
-    content: str = Field(min_length=1, max_length=2000)
-
-
-class ChatContext(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    student_id: Optional[UUID] = None
-    course_id: Optional[UUID] = None
-    student_name: Optional[str] = Field(default=None, max_length=255)
-    course_code: Optional[str] = Field(default=None, max_length=255)
-    group: Optional[str] = Field(default=None, max_length=255)
-    intent: Optional[str] = Field(default=None, max_length=40)
-
-
 class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000)
     session_id: Optional[str] = Field(default=None, max_length=36)
     temporary: bool = False
-    messages: list[TemporaryChatTurn] = Field(default_factory=list, max_length=16)
-    context_state: ChatContext = Field(default_factory=ChatContext)
+    # Every question is answered on its own: no client-held context or earlier turns are accepted (unknown fields an
+    # older client still sends are ignored).
 
     @model_validator(mode='after')
-    def isolate_temporary_context(self):
+    def isolate_temporary_chat(self):
         if self.temporary and self.session_id:
             raise ValueError('Temporary chats cannot use a saved session')
-        if not self.temporary and (self.messages or self.context_state.model_fields_set):
-            raise ValueError('Client chat context is only accepted for temporary chats')
         return self
 
     @field_validator("question")
@@ -140,10 +123,14 @@ class QueryResponse(BaseModel):
     success: bool
     row_count: int = 0
     session_id: Optional[str] = None
-    context_state: dict = Field(default_factory=dict)
     suggestions: list[str] = Field(default_factory=list)
     # What the server actually did for this answer (checks, plan, data read), shown under "Thinking"; never stored.
     steps: list[str] = Field(default_factory=list)
+    # Correlation id of this request's ai_trace log record, shown with errors so a failure can be found in the logs.
+    request_id: Optional[str] = None
+    # Structured result: {columns: [{key, label}], rows, total, truncated, sort}, and what it covered.
+    table: Optional[dict] = None
+    scope: Optional[dict] = None
 
 # Generic Response
 class MessageResponse(BaseModel):

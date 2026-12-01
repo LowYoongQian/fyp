@@ -1,7 +1,7 @@
 import { TextInput } from '../../components/LimitedTextField';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { apiService } from '../../services/api';
-import { BookOpen, MessageSquareCode, Send, Sparkles, UserRound, UsersRound } from 'lucide-react';
+import { apiService, type AnswerScope, type AnswerTable } from '../../services/api';
+import { ArrowDown, ArrowUp, BookOpen, MessageSquareCode, Send, Sparkles, UserRound, UsersRound } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ThinkingTrace } from '../../components/loading-ui/thinking-trace';
 import { InfinityLoop } from '../../components/loading-ui/infinity';
@@ -18,12 +18,75 @@ interface ChatMessage {
   /** What the server did for this answer and how long it took; only for answers received in this visit (never stored). */
   steps?: string[];
   seconds?: number;
+  /** The server's structured result (rows already limited to the caller's scope) and what it covered. */
+  table?: AnswerTable | null;
+  scope?: AnswerScope | null;
 }
 
 interface ChatRequestError {
-  response?: { data?: { detail?: string } };
+  response?: { data?: { detail?: string }; headers?: Record<string, string> };
   message?: string;
+  requestId?: string;
 }
+
+const PERCENT_COLUMNS = new Set(['rate', 'average', 'lowest', 'highest', 'attendance']);
+
+const formatCell = (key: string, value: string | number | null) => {
+  if (value === null || value === undefined || value === '') return PERCENT_COLUMNS.has(key) ? 'N/A' : '—';
+  return PERCENT_COLUMNS.has(key) && typeof value === 'number' ? `${value.toFixed(1)}%` : String(value);
+};
+
+/** A plain, sortable table of the rows the server returned. Sorting only reorders what is shown; it never asks for more data. */
+const AnswerTableView: React.FC<{ table: AnswerTable; scope?: AnswerScope | null }> = ({ table, scope }) => {
+  const [sort, setSort] = useState<{ column: number; descending: boolean } | null>(null);
+  const rows = useMemo(() => {
+    if (!sort) return table.rows;
+    const direction = sort.descending ? -1 : 1;
+    return [...table.rows].sort((a, b) => {
+      const x = a[sort.column], y = b[sort.column];
+      if (x === null || x === undefined) return 1;   // N/A always last
+      if (y === null || y === undefined) return -1;
+      return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y))) * direction;
+    });
+  }, [table.rows, sort]);
+  return (
+    <div className="space-y-2" data-answer-table>
+      <div className="max-h-[28rem] overflow-auto rounded-xl border border-slate-200">
+        <table className="w-full border-collapse text-left text-[11px]">
+          <thead className="sticky top-0 bg-slate-50 text-slate-500">
+            <tr>{table.columns.map((column, index) => {
+              const active = sort?.column === index;
+              return (
+                <th key={column.key} scope="col" aria-sort={active ? (sort.descending ? 'descending' : 'ascending') : 'none'} className="px-3 py-2 font-semibold">
+                  <button type="button" className="inline-flex items-center gap-1 hover:text-brand-blue"
+                    onClick={() => setSort(active ? { column: index, descending: !sort.descending } : { column: index, descending: false })}>
+                    {column.label}
+                    {active && (sort.descending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                  </button>
+                </th>
+              );
+            })}</tr>
+          </thead>
+          <tbody>
+            {rows.map((row, rowIndex) => (
+              <tr key={rowIndex} className="border-t border-slate-100">
+                {row.map((value, index) => {
+                  const key = table.columns[index]?.key ?? '';
+                  const tone = PERCENT_COLUMNS.has(key) && typeof value === 'number' ? (value >= 80 ? 'text-emerald-700' : 'text-rose-600') : 'text-slate-700';
+                  return <td key={index} className={`px-3 py-2 tabular-nums ${tone}`}>{formatCell(key, value)}</td>;
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="text-[10px] font-medium text-slate-400">
+        {table.truncated ? `Showing ${table.rows.length} of ${table.total} rows. Ask a narrower question to see the rest.` : `${table.total} row${table.total === 1 ? '' : 's'}.`}
+        {scope && ` Scope: ${[scope.semester, scope.courses.join(', '), scope.groups.join(', ')].filter(Boolean).join(' · ')}.`}
+      </p>
+    </div>
+  );
+};
 
 interface DisplayRecord {
   index: string;
@@ -85,7 +148,19 @@ const rateTone = (value: string) => {
     : 'border-rose-200 bg-rose-50 text-rose-600';
 };
 
-const AssistantMessageContent: React.FC<{ text: string; presentation: AssistantPresentation | null }> = ({ text, presentation }) => {
+const AssistantMessageContent: React.FC<{ text: string; presentation: AssistantPresentation | null; table?: AnswerTable | null; scope?: AnswerScope | null }> = ({ text, presentation, table, scope }) => {
+  if (table?.columns.length) {
+    // The text repeats the rows for text-only readers; with a table, show its summary line and any note after the list.
+    const parts = text.split('\n\n');
+    const notes = parts.slice(1).filter(part => !/^\d+\.\s/.test(part));
+    return (
+      <div className="space-y-3">
+        <p className="whitespace-pre-wrap font-semibold text-slate-800">{parts[0]}</p>
+        <AnswerTableView table={table} scope={scope} />
+        {notes.map(note => <p key={note} className="whitespace-pre-wrap text-slate-600">{note}</p>)}
+      </div>
+    );
+  }
   if (!presentation) return <p className="whitespace-pre-wrap">{text}</p>;
 
   if (presentation.type === 'attendance') {
@@ -203,7 +278,6 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
   // null: no follow-up state yet (a new chat, or an older saved chat), which shows the starters. A list, even an empty one, is what the
   // last answer showed, so an intentionally empty state is never replaced by the starters.
   const [followUps, setFollowUps] = useState<string[] | null>(null);
-  const contextRef = useRef<Record<string, string | null>>({});
   const requestRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
   const mountedRef = useRef(false);
@@ -289,6 +363,7 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
           id: message.id,
           sender: message.role === 'user' ? 'user' : 'system',
           text: message.content,
+          table: message.payload?.table, scope: message.payload?.scope,
         }));
         setMessages((current) => (current.length === 0 ? restored : current));
       } else {
@@ -325,6 +400,7 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
         id: message.id,
         sender: message.role === 'user' ? 'user' : 'system',
         text: message.content,
+        table: message.payload?.table, scope: message.payload?.scope,
       }));
       stickRef.current = false;
       if (pane) prependRef.current = { height: pane.scrollHeight, top: pane.scrollTop };
@@ -381,31 +457,31 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
 
     try {
       const response = await apiService.queryNatural(questionText, tab.temporary ? undefined : sessionId || undefined, {
-        temporary: tab.temporary, signal: controller.signal, context_state: contextRef.current,
-        messages: messages.filter(message => message.id !== 'welcome').slice(-16).map(message => ({
-          role: message.sender === 'user' ? 'user' : 'assistant', content: message.text.slice(0, 2000),
-        })),
+        temporary: tab.temporary, signal: controller.signal,
         onStep: (step) => { if (mountedRef.current && !controller.signal.aborted) setLiveSteps(current => [...current, step]); },
       });
       if (!mountedRef.current || controller.signal.aborted) return;
       if (response.session_id) { setSessionId(response.session_id); update(titleRef.current, response.session_id); }
-      contextRef.current = response.context_state || {};
       setFollowUps(response.suggestions || []);
       messageIdRef.current += 1;
       const systemMsg: ChatMessage = {
         id: `message-${messageIdRef.current}`,
         sender: 'system',
-        text: response.answer,
+        // A failed answer (planner outage, usage limit) is never saved, so its trace reference is shown now or never.
+        text: response.answer + (response.success === false && response.request_id ? ` (Reference: ${response.request_id.slice(0, 8)})` : ''),
         success: response.success,
         steps: response.steps,
         seconds: clockSeconds() - startedAt,
+        table: response.table, scope: response.scope,
       };
       setMessages(prev => [...prev, systemMsg]);
     } catch (err: unknown) {
       if (!mountedRef.current || controller.signal.aborted) return;
       console.error(err);
       const requestError = err as ChatRequestError;
-      const errDetail = requestError.response?.data?.detail || requestError.message || 'Connection failed.';
+      const reference = requestError.requestId || requestError.response?.headers?.['x-request-id'];
+      const errDetail = (requestError.response?.data?.detail || requestError.message || 'Connection failed.')
+        + (reference ? ` (Reference: ${reference.slice(0, 8)})` : '');
       messageIdRef.current += 1;
       const systemMsg: ChatMessage = {
         id: `message-${messageIdRef.current}`,
@@ -430,7 +506,7 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
           <div>
             <h3 className="font-display text-sm font-bold text-slate-800">Smart Attendance AI Assistant</h3>
             <span className="text-xs text-slate-400 block mt-0.5">
-              Secure attendance help powered by Inkling Small
+              Read-only answers from the courses you teach this semester
             </span>
           </div>
         </div>
@@ -463,11 +539,12 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
         {messages.map((msg) => {
           if (msg.id === 'welcome' && greeting === 'typing') return null;
           const isSystem = msg.sender === 'system';
-          const presentation = isSystem ? parseAssistantPresentation(msg.text) : null;
+          const presentation = isSystem && !msg.table ? parseAssistantPresentation(msg.text) : null;
+          const wide = presentation || msg.table;
           return (
             <div
               key={msg.id}
-              className={`flex gap-3 max-w-[85%] ${presentation ? 'w-full max-w-2xl' : ''} ${isSystem ? 'mr-auto text-left' : 'ml-auto flex-row-reverse text-right'}`}
+              className={`flex gap-3 max-w-[85%] ${wide ? 'w-full max-w-2xl' : ''} ${isSystem ? 'mr-auto text-left' : 'ml-auto flex-row-reverse text-right'}`}
             >
               {/* Profile Orb */}
               <div className={`h-8 w-8 rounded-full shrink-0 flex items-center justify-center border font-sans font-bold text-[10px] ${
@@ -479,16 +556,16 @@ const ChatThread: React.FC<{ tab: ChatTab; active: boolean;
               </div>
 
               {/* Chat Bubble */}
-              <div className="space-y-1.5">
+              <div className={`space-y-1.5 ${wide ? 'min-w-0 flex-1' : ''}`}>
                 {isSystem && !!msg.steps?.length && <div className="pt-1"><ThinkingTrace steps={msg.steps} seconds={msg.seconds} /></div>}
-                <div className={`p-4 text-xs leading-relaxed border shadow-sm ${presentation ? 'w-full' : ''} ${
+                <div className={`p-4 text-xs leading-relaxed border shadow-sm ${wide ? 'w-full' : ''} ${
                   isSystem
                     ? 'bg-white border-slate-100 text-slate-700 font-sans rounded-2xl rounded-tl-none'
                     : 'bg-brand-blue border-transparent text-white text-left font-sans rounded-2xl rounded-tr-none shadow-brand-blue/10'
                 }`}>
                   {msg.id === 'welcome' && greeting === 'writing'
                     ? <GreetingText text={msg.text} onDone={finishGreeting} />
-                    : <AssistantMessageContent text={msg.text} presentation={presentation} />}
+                    : <AssistantMessageContent text={msg.text} presentation={presentation} table={msg.table} scope={msg.scope} />}
                 </div>
               </div>
             </div>

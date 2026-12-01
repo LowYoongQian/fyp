@@ -148,6 +148,10 @@ class AIChatSession(Base):
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
     context_state = Column(JSONB, nullable=False, default=dict, server_default="{}")
+    # Every course/group/student the chat has shown, revalidated on each read; NULL (older chats) is never shown.
+    scope_keys = Column(JSONB, nullable=True)
+    # The end of the chat's semester; the chat is hidden and then deleted after it (semester retention).
+    expires_on = Column(Date, nullable=True, index=True)
 
 
 class AIChatMessage(Base):
@@ -157,6 +161,7 @@ class AIChatMessage(Base):
     role       = Column(String(16), nullable=False)
     content    = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=func.now(), nullable=False, index=True)
+    payload    = Column(JSONB, nullable=True)  # an assistant answer's table and scope, for reopening the chat
 
 # Programmes table
 class Programme(Base):
