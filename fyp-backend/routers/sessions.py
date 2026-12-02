@@ -661,15 +661,21 @@ def student_check_in(id: str, body: AttendanceSubmit, request: Request, db: Sess
         distance    = _cosine_distance(live_vec, stored_vec)
         confidence_score = round(1.0 - distance, 4)
         if distance > _FACE_MATCH_THRESHOLD:
+            # FR-04: the numbers stay in the server log. Keep "identity could not be verified": the installed app maps it.
+            logging.getLogger(__name__).info("Check-in face mismatch: session %s, student %s, distance %.3f > threshold %s",
+                                             id, student.id, distance, _FACE_MATCH_THRESHOLD)
             raise HTTPException(
                 status_code=403,
-                detail=f"Face identity could not be verified (distance {distance:.3f} > threshold {_FACE_MATCH_THRESHOLD}). "
-                       "Ensure good lighting and look directly at the camera."
+                detail="Face identity could not be verified. Ensure good lighting and look directly at the camera."
             )
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Face matching error: {exc}")
+        # FR-10: no exception text to the client. "unavailable" makes the installed app show this sentence as written.
+        logging.getLogger(__name__).error("Check-in face matching failed: session %s, student %s (%s)",
+                                          id, student.id, type(exc).__name__, exc_info=True)
+        raise HTTPException(status_code=500,
+                            detail="Face verification is unavailable because of a server error. Please try again later.") from exc
 
     # Behavioral biometrics: flag abnormally fast completions as suspicious.
     # Legitimate users need at least ~800 ms per challenge (2 challenges → ~1600 ms minimum).
