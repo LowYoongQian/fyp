@@ -113,4 +113,3 @@ def test_probe_failed_upload_never_attaches_and_owes_delete(pg, monkeypatch):
     assert face_enrolment.stage_photo(db, student.id, 'synthetic') is None
     assert len(deleted) == 1 and deleted[0].startswith(f'{student.id}/')
     assert db.query(FacePhotoCleanup).count() == 0
-
