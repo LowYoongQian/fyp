@@ -563,8 +563,8 @@ export interface StudentAttendanceRecord {
 
 export interface MedicalLeaveRecord {
   id: string;
-  course_id: string;
-  course_code: string;
+  course_id: string | null;  // null = date-based leave covering every enrolled course
+  course_code: string | null;
   course_name: string;
   class_group: string;
   start_date: string;

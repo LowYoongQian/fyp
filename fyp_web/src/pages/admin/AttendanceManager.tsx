@@ -940,11 +940,13 @@ export const AttendanceManager: React.FC = () => {
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {filteredAttendance.map((record) => {
+                        // The server only accepts edits on an open or held class (domain/attendance.py require_editable_class).
+                        const locked = !!selectedSession.class_status && !['open', 'completed'].includes(selectedSession.class_status);
                         const isSubmitting = submittingStudentId === record.student_id;
                         const present = record.status === 'present';
                         const check = (passed: boolean, type: 'wifi' | 'liveness', Icon: React.ElementType, yes: string) => !present
                           ? <span className="text-slate-300 dark:text-slate-600" title="Only checked for present students">—</span>
-                          : <button type="button" onClick={() => handleToggleOverride(record, type)} disabled={isSubmitting}
+                          : <button type="button" onClick={() => handleToggleOverride(record, type)} disabled={isSubmitting || locked}
                               title={passed ? 'Click to mark as not checked' : 'Click to mark as checked'}
                               className={`inline-flex h-7 w-24 items-center justify-center gap-1 rounded-full border text-[10.5px] font-semibold transition-colors cursor-pointer disabled:cursor-wait ${passed
                                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
@@ -984,7 +986,8 @@ export const AttendanceManager: React.FC = () => {
                               <button
                                 type="button"
                                 onClick={() => handleToggleStatus(record)}
-                                disabled={isSubmitting}
+                                disabled={isSubmitting || locked}
+                                title={locked ? 'Attendance can only be changed for an open or completed class' : undefined}
                                 className={`inline-flex h-8 w-28 items-center justify-center whitespace-nowrap rounded-lg border text-[11px] font-bold transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60 ${present
                                   ? 'attendance-mark-absent border-rose-200 bg-white text-rose-600 hover:bg-rose-50 dark:bg-slate-900'
                                   : 'attendance-mark-present border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700'}`}

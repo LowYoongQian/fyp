@@ -18,8 +18,7 @@ import {
   Download,
   ChevronDown,
   ChevronLeft,
-  ChevronRight,
-  Check
+  ChevronRight
 } from 'lucide-react';
 import { swalSuccess, swalError } from '../../utils/swal';
 import { apiService, type MedicalLeaveRecord } from '../../services/api';
@@ -50,7 +49,7 @@ interface MCRecord {
 }
 
 const toMCRecord = (row: MedicalLeaveRecord): MCRecord => ({
-  id: row.id, courseCode: row.course_code, courseName: row.course_name,
+  id: row.id, courseCode: row.course_code ?? '', courseName: row.course_name,  // date-based leave has no course
   classGroup: row.class_group, startDate: row.start_date, endDate: row.end_date,
   reason: row.reason, fileName: row.file_name, fileType: row.file_type,
   fileSize: `${(row.file_size / 1024 / 1024).toFixed(2)} MB`,
@@ -66,7 +65,6 @@ export const StudentMC: React.FC = () => {
   
   // Modal & Form state
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [courseSelection, setSelectedCourse] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [reason, setReason] = useState('');
@@ -101,7 +99,6 @@ export const StudentMC: React.FC = () => {
     locate: async (id, signal) => { const result = await apiService.studentMedicalPage({ page: 1, per_page: 8, focus_id: id }, signal); return { found: !!result.focus?.found, page: result.page }; },
     apply: page => { setFilterStatus('All'); setSearchQuery(''); setSubmissionRange({ from: '', to: '' });
       setPageSelection({ key: JSON.stringify([user?.user_id, 'All', '', { from: '', to: '' }]), page }); } });
-  const selectedCourse = enrolledCourses.some(course => course.id === courseSelection) ? courseSelection : enrolledCourses[0]?.id || '';
 
   useEffect(() => {
     if (!isModalOpen && !previewMC) return;
@@ -249,9 +246,8 @@ export const StudentMC: React.FC = () => {
       return;
     }
 
-    if (!selectedCourse) return swalError('Course Missing', 'Select a course.');
     const data = new FormData();
-    data.append('course_id', selectedCourse); data.append('start_date', startDate);
+    data.append('start_date', startDate);
     data.append('end_date', endDate); data.append('reason', reason.trim()); data.append('proof', file);
     setIsUploading(true); setUploadProgress(0); setSubmitted(false);
     try {
@@ -269,7 +265,7 @@ export const StudentMC: React.FC = () => {
       setCurrentPage(1);
       void refresh();
       setSubmitted(true);
-      swalSuccess('Leave Submitted', 'Your medical leave was sent for staff review.');
+      swalSuccess('Leave Submitted', 'Your medical leave was sent for administrator review.');
     } catch (error) {
       setUploadProgress(0);
       swalError('Submit Failed', apiErrorMessage(error, 'Could not submit medical leave.'));
@@ -427,8 +423,8 @@ export const StudentMC: React.FC = () => {
                     </td>
 
                     <td className="py-3.5 px-4">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">{rec.courseCode}</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">{rec.courseName}</div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{rec.courseCode || rec.courseName}</div>
+                      {rec.courseCode && <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">{rec.courseName}</div>}
                     </td>
 
                     <td className="py-3.5 px-4 text-slate-700 dark:text-slate-300 whitespace-nowrap">
@@ -527,16 +523,7 @@ export const StudentMC: React.FC = () => {
             {/* Modal Body */}
             <form onSubmit={handleSubmitMC} className="p-6 space-y-5 overflow-y-auto">
               <fieldset disabled={isUploading || submitted} className="space-y-5">
-              {/* Select Course */}
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">Course</label>
-                <CourseSelect
-                  key={`course-${selectedCourse}`}
-                  value={selectedCourse}
-                  onChange={value => setSelectedCourse(() => value)}
-                  options={enrolledCourses}
-                />
-              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Medical leave covers all your classes between the dates you choose.</p>
 
               {/* Absence Date Range */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -731,7 +718,7 @@ export const StudentMC: React.FC = () => {
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div>
                 <span className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400">{previewMC.id}</span>
-                <h3 id="medical-leave-details-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">{previewMC.courseCode} - {previewMC.courseName}</h3>
+                <h3 id="medical-leave-details-title" className="text-sm font-bold text-slate-900 dark:text-slate-100">{previewMC.courseCode ? `${previewMC.courseCode} - ` : ''}{previewMC.courseName}</h3>
               </div>
               <button
                 onClick={() => setPreviewMC(null)}
@@ -829,87 +816,6 @@ function getLocalDateValue(date = new Date()) {
     String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0'),
   ].join('-');
-}
-
-function CourseSelect({
-  value,
-  onChange,
-  options,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  options: Array<{ id: string; code: string; name: string; group: string }>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [displayValue, setDisplayValue] = useState(value);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const selected = options.find(option => option.id === displayValue) ?? options[0];
-
-  useEffect(() => setDisplayValue(value), [value]);
-
-  useEffect(() => {
-    const close = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('mousedown', close);
-    return () => document.removeEventListener('mousedown', close);
-  }, []);
-
-  return (
-    <div ref={rootRef} className="relative">
-      <button
-        type="button"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        onClick={() => setOpen(current => !current)}
-        className={`w-full min-w-0 flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border text-slate-900 dark:text-slate-100 text-xs font-semibold text-left shadow-2xs transition-all cursor-pointer ${
-          open
-            ? 'border-brand-blue ring-2 ring-brand-blue/10'
-            : 'border-slate-200 dark:border-slate-700 hover:border-blue-300 dark:hover:border-slate-600'
-        }`}
-      >
-        <span key={`course-label-${displayValue}`} className="min-w-0 flex-1 truncate animate-in fade-in duration-150">
-          {selected ? `${selected.code} - ${selected.name} (${selected.group})` : 'Select course'}
-        </span>
-        <ChevronDown className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-200 ${open ? 'rotate-180 text-brand-blue' : ''}`} />
-      </button>
-
-      {open && (
-        <FloatingPanel
-          role="listbox"
-          className="absolute left-0 right-0 top-full z-40 mt-2 overflow-hidden rounded-xl border border-slate-200 bg-white p-1.5 shadow-xl dark:border-slate-700 dark:bg-slate-900 animate-in fade-in zoom-in-95 duration-150"
-        >
-          {options.map(option => {
-            const isSelected = option.id === displayValue;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                role="option"
-                aria-selected={isSelected}
-                onClick={() => {
-                  setDisplayValue(option.id);
-                  onChange(option.id);
-                  setOpen(false);
-                }}
-                className={`w-full flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-brand-blue text-white'
-                    : 'text-slate-700 hover:bg-blue-50 hover:text-brand-blue dark:text-slate-200 dark:hover:bg-blue-500/10'
-                }`}
-              >
-                <span className="min-w-0">
-                  <span className="block truncate text-xs font-bold">{option.code} · {option.name}</span>
-                  <span className={`block text-[10px] ${isSelected ? 'text-blue-100' : 'text-slate-400'}`}>Group {option.group}</span>
-                </span>
-                {isSelected && <Check className="h-4 w-4 shrink-0" />}
-              </button>
-            );
-          })}
-        </FloatingPanel>
-      )}
-    </div>
-  );
 }
 
 function MedicalLeaveDatePicker({
