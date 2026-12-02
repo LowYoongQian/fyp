@@ -716,17 +716,22 @@ def test_lecturer_api_scopes_and_warning_preview(offering, monkeypatch):
                 db.add(AttendanceRecord(student_id=first, session_id=lesson.id, status='present'))
         db.commit()
     risk_service.process_risk_updates(limit=100)
-    from domain.risk_access import teaching_group_filter
-    from routers.llm import _answer_from_database
+    # The AI Assistant reads the same stored assessments through its handlers and the teaching scope (no LLM involved):
+    # the G1 tutor sees the G1 student's assessment, but neither the G2 student's nor a formal list entry for them.
+    from domain.ai_assistant import FormalRiskList, StudentRisk
+    from domain.ai_handlers import HANDLERS, Ctx, build_scope
     with SessionLocal() as db:
-        group_one_teacher = db.query(Lecturer).filter_by(user_id=cursor).one()
-        course = db.get(Course, offering['course'])
-        scope = teaching_group_filter(db, group_one_teacher.id)
-        _, visible_risks = _answer_from_database(db, {'intent': 'risk_list'}, [course],
-                                                 enrolment_scope=scope, formal_risk=True)
-        _, visible_student = _answer_from_database(db, {'intent': 'student_risk', 'student_id': second}, [course],
-                                                   enrolment_scope=scope)
-        assert visible_risks == 0 and visible_student == 0
+        scope = build_scope(db, db.query(Lecturer).filter_by(user_id=cursor).one())
+        assert offering['course'] in scope.course_ids
+
+        def ai(intent, plan, student=None):
+            return HANDLERS[intent](Ctx(db, scope, student and db.get(Student, student), lambda _: None), plan)
+        own = ai('student_risk', StudentRisk(intent='student_risk', student='STUDENT_1'), first)
+        assert own.row_count == 1 and own.students == {(first, offering['course'])}
+        other = ai('student_risk', StudentRisk(intent='student_risk', student='STUDENT_1'), second)
+        assert other.row_count == 0 and not other.students and not other.table
+        formal = ai('formal_risk_list', FormalRiskList(intent='formal_risk_list'))
+        assert second not in {student for student, _ in formal.students}
     app = FastAPI()
     app.include_router(analytics.router)
     app.include_router(lecturers.router)
