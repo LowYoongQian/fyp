@@ -12,6 +12,7 @@ export function accountRoleLabel(account: AccountRole | null | undefined): strin
   return 'User';
 }
 
+// Any teaching staff account; which courses and groups it may address comes from its teaching assignments (server-side).
 export function canPublishCourseNotices(account: AccountRole | null | undefined): boolean {
-  return account?.role === 'lecturer' && account.staff_role?.trim().toLowerCase() === 'lecturer';
+  return account?.role === 'lecturer';
 }

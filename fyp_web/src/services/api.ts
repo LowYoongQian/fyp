@@ -415,7 +415,8 @@ export interface CourseAnnouncementOption {
   id: string;
   course_code: string;
   course_name: string;
-  groups: string[];
+  groups: string[];   // the groups this person may notify
+  all_groups: boolean;   // a Lecture assignment: may notify every group
 }
 
 export interface AdminStudent {
