@@ -39,7 +39,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # fetch failure breaks the build instead of a live check-in.
 ENV DEEPFACE_HOME=/opt/deepface
 RUN mkdir -p $DEEPFACE_HOME && \
-    python -c "from deepface import DeepFace; DeepFace.build_model('ArcFace')"
+    python -c "from deepface import DeepFace; DeepFace.build_model('ArcFace'); DeepFace.build_model('Fasnet', task='spoofing')"
 
 # Copy backend source code (after deps + weights so code edits don't invalidate them)
 COPY fyp-backend/ .
