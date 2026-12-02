@@ -885,6 +885,11 @@ def get_course_sessions(course_id: str, db: Session = Depends(get_db), current_u
         ClassSession.course_id == course_id,
         ClassSession.status.in_(["open", "completed"]),
     ).order_by(ClassSession.scheduled_start.desc().nullslast()).all()
+    # Staff see only the classes they are responsible for (own meeting; a replacement inherits its original's), on the
+    # web Attendance page and in the app's class history alike. Admins keep every class.
+    if current_user.role != "admin":
+        lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
+        sessions = [lesson for lesson in sessions if responsible_for_class(db, lecturer.id, lesson)]
     return sessions
 
 
