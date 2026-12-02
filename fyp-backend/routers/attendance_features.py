@@ -1,6 +1,6 @@
 from domain.medical_leave import review_attendance_request
 from domain.notification_detail import notification_detail
-from domain.notification_inbox import TAB_KINDS, DEFAULT_TABS, inbox_counts, public_notification, recipient_notifications, tab_expression, notify_administrators, enqueue_notification
+from domain.notification_inbox import TAB_KINDS, DEFAULT_TABS, inbox_counts, public_notification, recipient_notifications, tab_expression, enqueue_notification
 from domain.record_pages import RecordFilters
 import json
 import math
@@ -16,13 +16,14 @@ from sqlalchemy.orm import Session
 from db.database import get_db
 from db.models import (
     Announcement, AttendanceRecord, AttendanceRequest, ClassMeeting, ClassSession, Course,
-    CourseStaffAssignment, Enrolment, Lecturer, Student, User, UserNotification,
+    Enrolment, Lecturer, Student, User, UserNotification,
 )
 from domain.attendance import CREDITED_STATUSES, attendance_status, session_hours, require_session_enrolment
 from domain.scheduler import get_course_group_slots, session_checkin_state
 from domain import semesters, timetable_access
 from domain.announcements import visible_announcements
 from domain.timetable_access import NOT_CURRENT, teaching_course_ids
+from domain.risk_access import class_lecturer_id, responsible_for_class
 from utils.db_helpers import my_course_ids, require_own_profile
 from utils.security import get_current_user, require_lecturer, require_student
 from utils.timeutil import campus_now, iso_utc, local_offset, utcnow
@@ -462,8 +463,10 @@ def reconcile_offline_checkin(session_id: str, body: OfflineRecovery,
 def create_student_request(body: AttendanceRequestCreate, db: Session = Depends(get_db), current_user: User = Depends(require_student)):
     student = require_own_profile(db, Student, current_user.id, "Student")
     kind = body.request_type.strip().lower()
-    if kind not in ("leave", "correction"):
-        raise HTTPException(400, "Request type must be leave or correction")
+    if kind == "leave":
+        raise HTTPException(400, "Use Medical Leave to apply for leave")
+    if kind != "correction":
+        raise HTTPException(400, "Request type must be correction")
     enrolment = db.query(Enrolment).filter(Enrolment.student_id == student.id, Enrolment.course_id == body.course_id).first()
     course = db.get(Course, body.course_id)
     if not enrolment or not course:
@@ -486,15 +489,13 @@ def create_student_request(body: AttendanceRequestCreate, db: Session = Depends(
                             request_type=kind, reason=body.reason.strip())
     db.add(row)
     db.flush()
-    staff_ids = {course.lecturer_id} if course.lecturer_id else set()
-    staff_ids.update(a.lecturer_id for a in db.query(CourseStaffAssignment).filter(CourseStaffAssignment.course_id == course.id).all())
-    for lecturer in db.query(Lecturer).filter(Lecturer.id.in_(staff_ids)).all() if staff_ids else []:
-        add_notification(db, lecturer.user_id, "attendance_request", "New attendance request",
+    # Only the lecturer responsible for this class decides a correction, so only they are told (no course staff, no admins).
+    teacher_id = class_lecturer_id(db, session)
+    teacher = db.get(Lecturer, teacher_id) if teacher_id else None
+    if teacher and teacher.user_id:
+        add_notification(db, teacher.user_id, "attendance_request", "New attendance request",
                          f"{student.name} sent a {kind} request for {course.course_code}.",
                          f"request:{row.id}:submitted", {"request_id": row.id})
-    notify_administrators(db, "medical_submission" if kind == "leave" else "attendance_request",
-        "New attendance request", f"{student.name} sent a {kind} request for {course.course_code}.",
-        f"request:{row.id}:submitted", {"request_id": row.id})
     db.commit()
     db.refresh(row)
     return _request_dict(row, course)
@@ -515,13 +516,18 @@ def cancel_student_request(request_id: str, db: Session = Depends(get_db), curre
 
 @router.get("/lecturers/me/attendance-requests")
 def lecturer_requests(status: str = "pending", db: Session = Depends(get_db), current_user: User = Depends(require_lecturer)):
-    query = db.query(AttendanceRequest, Course, Student).join(Course, Course.id == AttendanceRequest.course_id).join(Student, Student.id == AttendanceRequest.student_id)
-    if current_user.role != "admin":
-        lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
-        query = query.filter(AttendanceRequest.course_id.in_(teaching_course_ids(db, lecturer.id)))
+    # Corrections only, and only for classes the caller teaches. Medical leave is decided by administrators on the MC page;
+    # administrators have no correction review here.
+    if current_user.role == "admin":
+        return []
+    lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
+    query = db.query(AttendanceRequest, Course, Student, ClassSession).join(Course, Course.id == AttendanceRequest.course_id).join(
+        Student, Student.id == AttendanceRequest.student_id).join(ClassSession, ClassSession.id == AttendanceRequest.session_id).filter(
+        AttendanceRequest.course_id.in_(teaching_course_ids(db, lecturer.id)), AttendanceRequest.request_type == "correction")
     if status != "all":
         query = query.filter(AttendanceRequest.status == status)
-    return [_request_dict(row, course, student) for row, course, student in query.order_by(AttendanceRequest.created_at.desc()).all()]
+    return [_request_dict(row, course, student) for row, course, student, lesson in query.order_by(AttendanceRequest.created_at.desc()).all()
+            if responsible_for_class(db, lecturer.id, lesson)]
 
 
 @router.patch("/lecturers/me/attendance-requests/{request_id}")
@@ -529,6 +535,8 @@ def review_request(request_id: str, body: AttendanceRequestReview, db: Session =
     decision = body.status.strip().lower()
     if decision not in ("approved", "rejected"):
         raise HTTPException(400, "Status must be approved or rejected")
+    if current_user.role == "admin":
+        raise HTTPException(403, "Correction requests are reviewed by the class's own lecturer")
     row = db.query(AttendanceRequest).filter(AttendanceRequest.id == request_id).with_for_update().first()
     if not row:
         raise HTTPException(404, "Request not found")
@@ -540,6 +548,11 @@ def review_request(request_id: str, body: AttendanceRequestReview, db: Session =
             raise HTTPException(403, "This request is outside your courses")
         if row.course_id not in teaching_course_ids(db, lecturer.id):
             raise HTTPException(403, NOT_CURRENT)
+        if row.request_type != "correction":
+            raise HTTPException(403, "Medical leave is reviewed by an administrator")
+        lesson = db.get(ClassSession, row.session_id) if row.session_id else None
+        if lesson is None or not responsible_for_class(db, lecturer.id, lesson):
+            raise HTTPException(403, "Only the lecturer of this class can review this request")
     review_attendance_request(db, row, decision, current_user.id, body.note)
     student = db.get(Student, row.student_id)
     course = db.get(Course, row.course_id)

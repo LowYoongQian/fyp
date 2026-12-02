@@ -20,12 +20,12 @@ from db.models import (
     Student,
     User,
 )
-from domain.attendance import attendance_status, preserve_approved_leave, require_session_enrolment
+from domain.attendance import attendance_status, preserve_approved_leave, require_editable_class, require_session_enrolment
 from domain import timetable_access
 from domain.semesters import campus_date, course_semester, require_semester_date, within_semester
 from domain.checkin_challenge import consume_challenge, issue_challenge
 from domain.audit import log_audit_event
-from domain.risk_access import require_risk_access, scoped_enrolments
+from domain.risk_access import class_lecturer_id, require_risk_access, responsible_for_class, scoped_enrolments
 from domain.attendance_audit import attendance_snapshot, audit_attendance_edit
 from domain.class_lifecycle import (
     barred_list_readiness,
@@ -89,6 +89,15 @@ def require_course_access(db: Session, current_user: User, course_id: str, actio
     if course.id not in timetable_access.teaching_course_ids(db, lecturer.id):
         raise HTTPException(status_code=403, detail=timetable_access.NOT_CURRENT)
     return course
+
+
+def require_class_responsibility(db: Session, current_user: User, lesson: ClassSession) -> None:
+    """Class actions and attendance edits: admins, or the lecturer of this class's own timetable meeting."""
+    if current_user.role == "admin":
+        return
+    lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
+    if not responsible_for_class(db, lecturer.id, lesson):
+        raise HTTPException(status_code=403, detail="You can only manage classes you teach")
 
 
 def validate_session_opening(db: Session, course_id: str, class_group: str, now: datetime,
@@ -158,6 +167,10 @@ def _notify_course_people(db: Session, lesson: ClassSession, kind: str, title: s
         students = students.filter(Enrolment.class_group == lesson.class_group)
     user_ids = {student.user_id for student in students.all() if student.user_id}
     user_ids.update(user_id for (user_id,) in db.query(User.id).filter(User.role == "admin").all())
+    lecturer_id = class_lecturer_id(db, lesson)
+    lecturer = db.get(Lecturer, lecturer_id) if lecturer_id else None
+    if lecturer and lecturer.user_id:   # the class's own lecturer only, not every course teacher
+        user_ids.add(lecturer.user_id)
     for user_id in user_ids:
         add_notification(
             db, user_id, kind, title, body,
@@ -235,6 +248,10 @@ def open_session(body: SessionCreate, db: Session = Depends(get_db), current_use
     slot = validate_session_opening(db, body.course_id, body.class_group, now_local, body.meeting_id)
     if not slot:
         raise HTTPException(status_code=400, detail="No matching class is scheduled today")
+    if current_user.role != "admin":
+        meeting = db.get(ClassMeeting, slot["meeting_id"])
+        if not meeting or meeting.lecturer_id != require_own_profile(db, Lecturer, current_user.id, "Lecturer").id:
+            raise HTTPException(status_code=403, detail="You can only manage classes you teach")
     scheduled_start, scheduled_end = _scheduled_bounds(slot, now_local.date())
 
     # Check if there is already an active session for this course and group
@@ -335,7 +352,8 @@ def get_todays_classes(db: Session = Depends(get_db), current_user: User = Depen
     if current_user.role != "admin":
         replacements = replacements.filter(ClassSession.course_id.in_(timetable_access.teaching_course_ids(db, lecturer.id)))
     existing_ids = {str(item["id"]) for item in result}
-    replacements = [lesson for lesson in replacements.all() if str(lesson.id) not in existing_ids]
+    replacements = [lesson for lesson in replacements.all() if str(lesson.id) not in existing_ids
+                    and (current_user.role == "admin" or class_lecturer_id(db, lesson) == lecturer.id)]
     missing = {lesson.course_id for lesson in replacements} - set(courses)
     if missing:
         courses.update({c.id: c for c in db.query(Course).filter(Course.id.in_(missing))})
@@ -359,6 +377,7 @@ def get_classes_needing_attention(db: Session = Depends(get_db),
                                   current_user: User = Depends(require_lecturer)):
     """Return every unresolved class the lecturer can act on, not only today's."""
     query = db.query(ClassSession).filter(ClassSession.status == "needs_attention")
+    lecturer = None
     if current_user.role != "admin":
         lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
         query = query.filter(ClassSession.course_id.in_(timetable_access.teaching_course_ids(db, lecturer.id)))
@@ -371,6 +390,9 @@ def get_classes_needing_attention(db: Session = Depends(get_db),
     meeting_of = {lesson.id: lesson.meeting_id or source_meeting_id(db, lesson) for lesson in lessons}
     meeting_ids = {meeting_id for meeting_id in meeting_of.values() if meeting_id}
     meetings = {m.id: m for m in db.query(ClassMeeting).filter(ClassMeeting.id.in_(meeting_ids))} if meeting_ids else {}
+    if lecturer is not None:   # only classes this lecturer may act on (their own meetings)
+        lessons = [lesson for lesson in lessons
+                   if meetings.get(meeting_of[lesson.id]) and meetings[meeting_of[lesson.id]].lecturer_id == lecturer.id]
     course_ids = {lesson.course_id for lesson in lessons}
     courses = {c.id: c for c in db.query(Course).filter(Course.id.in_(course_ids))} if course_ids else {}
     for lesson in lessons:
@@ -397,6 +419,7 @@ def get_classes_needing_attention(db: Session = Depends(get_db),
 def open_scheduled_class(id: str, db: Session = Depends(get_db), current_user: User = Depends(require_lecturer)):
     lesson = _lock_class_session(db, id)
     require_course_access(db, current_user, lesson.course_id, "open this class")
+    require_class_responsibility(db, current_user, lesson)
     now = utcnow()
     require_semester_date(db, lesson.course_id, campus_date(now))
     if lesson.scheduled_start:
@@ -421,6 +444,7 @@ def mark_missed_class_as_held(id: str, db: Session = Depends(get_db),
                               current_user: User = Depends(require_lecturer)):
     lesson = _lock_class_session(db, id)
     require_course_access(db, current_user, lesson.course_id, "resolve this class")
+    require_class_responsibility(db, current_user, lesson)
     try:
         mark_class_held(lesson, current_user.id)
         apply_approved_medical_leave(db, lesson)
@@ -440,6 +464,7 @@ def cancel_class(id: str, body: ClassCancellation, db: Session = Depends(get_db)
                  current_user: User = Depends(require_lecturer)):
     lesson = _lock_class_session(db, id)
     course = require_course_access(db, current_user, lesson.course_id, "cancel this class")
+    require_class_responsibility(db, current_user, lesson)
     if lesson.status not in ("scheduled", "needs_attention"):
         raise HTTPException(status_code=400, detail=f"A {lesson.status} class cannot be cancelled")
     lesson.status = "cancelled"
@@ -467,6 +492,7 @@ def arrange_replacement_class(id: str, body: ReplacementClassCreate,
                               db: Session = Depends(get_db), current_user: User = Depends(require_lecturer)):
     cancelled = get_or_404(db, ClassSession, id, "Cancelled class")
     course = require_course_access(db, current_user, cancelled.course_id, "arrange a replacement class")
+    require_class_responsibility(db, current_user, cancelled)
     require_semester_date(db, course.id, campus_now().date())
     require_semester_date(db, course.id, campus_date(body.scheduled_start))
     require_semester_date(db, course.id, campus_date(body.scheduled_end))
@@ -856,6 +882,8 @@ def update_lecturer_attendance(
 ):
     session = get_or_404(db, ClassSession, session_id, "Session")
     require_course_access(db, current_user, session.course_id, "edit attendance")
+    require_class_responsibility(db, current_user, session)
+    require_editable_class(session)
 
     if body.status not in ["present", "absent"]:
         raise HTTPException(status_code=400, detail="Invalid status. Must be 'present' or 'absent'")

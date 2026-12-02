@@ -69,6 +69,22 @@ def teaches_group(db, lecturer_id, course_id, group):
     ).first() is not None
 
 
+def class_lecturer_id(db, session):
+    """The lecturer of the timetable meeting behind a class (a replacement inherits its original's); None if nobody is assigned."""
+    from domain.session_sync import source_meeting_id
+    meeting_id = source_meeting_id(db, session)
+    meeting = db.get(ClassMeeting, meeting_id) if meeting_id else None
+    return meeting.lecturer_id if meeting else None
+
+
+def responsible_for_class(db, lecturer_id, session):
+    """Who may act on one class (open, cancel, held, replacement, attendance edits, correction review): only the lecturer of
+    its own meeting, in a current-semester course. Narrower than the read scope above: a Lecture does not cover a tutorial or
+    practical. Staff are not replaced mid-semester, so the meeting's lecturer stands for every past class of it."""
+    return (lecturer_id is not None and class_lecturer_id(db, session) == lecturer_id
+            and session.course_id in teaching_course_ids(db, lecturer_id))
+
+
 def scoped_enrolments(db, user):
     query = db.query(Enrolment)
     if user.role == "admin":

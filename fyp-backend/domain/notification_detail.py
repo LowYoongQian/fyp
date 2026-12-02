@@ -10,6 +10,7 @@ import re
 from fastapi import HTTPException
 
 from db.models import AttendanceRequest, ClassMeeting, ClassSession, Course, Enrolment, Lecturer, Student, UserNotification
+from domain.risk_access import responsible_for_class
 from utils.db_helpers import my_course_ids
 from utils.timeutil import iso_utc
 
@@ -110,7 +111,16 @@ def notification_detail(db, user, notification_id):
             raise HTTPException(404, "This request is no longer available.")
         student = db.get(Student, request.student_id)
         owner_ok = user.role == "student" and student is not None and student.user_id == user.id
-        if not (owner_ok or (user.role != "student" and _may_see_course(db, user, request.course_id))):
+        if user.role == "admin":   # medical leave only; corrections belong to the class's own lecturer
+            staff_ok = request.request_type == "leave"
+        elif user.role == "lecturer":   # corrections of a class they teach; never medical leave
+            lecturer = db.query(Lecturer).filter(Lecturer.user_id == user.id).first()
+            lesson = db.get(ClassSession, request.session_id) if request.session_id else None
+            staff_ok = (request.request_type == "correction" and lecturer is not None and lesson is not None
+                        and responsible_for_class(db, lecturer.id, lesson))
+        else:
+            staff_ok = False
+        if not (owner_ok or staff_ok):
             raise HTTPException(403, "You no longer have access to this request.")
         return {"kind": "request", "item": _request_item(request, course, student, user)}
     raise HTTPException(404, "This notification has no detail view.")

@@ -12,7 +12,7 @@ from db.models import (
     Student,
     UserNotification,
 )
-from domain.attendance import preserve_approved_leave
+from domain.attendance import preserve_approved_leave, require_editable_class
 from utils.timeutil import local_offset, utcnow
 
 
@@ -66,9 +66,12 @@ def review_attendance_request(db, row, decision, reviewer_id, note):
     if decision == "approved":
         if row.session_id:
             session = db.get(ClassSession, row.session_id)
+            if session is None:
+                raise HTTPException(409, "The class for this request no longer exists")
             if row.request_type == "leave":
                 _credit_leave(db, row, session)
             else:
+                require_editable_class(session)
                 record = db.query(AttendanceRecord).filter(
                     AttendanceRecord.student_id == row.student_id,
                     AttendanceRecord.session_id == row.session_id,

@@ -6,8 +6,7 @@ from sqlalchemy import String, and_, case, cast, exists, false, func, or_, selec
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from db.models import AttendanceRequest, Lecturer, Student, User, UserNotification
-from utils.db_helpers import my_course_ids
+from db.models import AttendanceRequest, ClassSession, Lecturer, Student, User, UserNotification
 from utils.timeutil import iso_utc, utcnow
 
 TAB_KINDS = {
@@ -52,18 +51,30 @@ def recipient_notifications(db, user):
         return query.filter(false())
     if user.role != "admin":
         query = query.filter(UserNotification.kind.notin_(("medical_submission", "feedback_submission", "class_attention_escalated")))
+    if user.role == "admin":   # correction notices: only the class's own lecturer may see or decide those requests
+        query = query.filter(UserNotification.kind != "attendance_request")
     if user.role == "student":
         query = query.filter(UserNotification.kind.notin_(("attendance_request", "class_needs_attention")))
     elif user.role == "lecturer":
         lecturer = db.query(Lecturer).filter(Lecturer.user_id == user.id).first()
-        courses = my_course_ids(db, lecturer.id) if lecturer else []
+        # Delivered notices follow today's rule: corrections of classes this lecturer teaches; never medical leave.
         current_request = exists().where(and_(
-            AttendanceRequest.course_id.in_(courses),
+            AttendanceRequest.id.in_(responsible_correction_ids(db, lecturer.id) if lecturer else []),
             func.replace(UserNotification.dedupe_key, "-", "").like(
                 "request:" + func.replace(cast(AttendanceRequest.id, String), "-", "") + ":%"),
         )).correlate(UserNotification)
         query = query.filter(or_(UserNotification.kind != "attendance_request", current_request))
     return query
+
+
+def responsible_correction_ids(db, lecturer_id):
+    """Correction requests whose class this lecturer teaches (current-semester courses)."""
+    # ponytail: per-row responsibility check in Python; corrections per lecturer are few. Move to SQL if that changes.
+    from domain.risk_access import responsible_for_class
+    from domain.timetable_access import teaching_course_ids
+    rows = db.query(AttendanceRequest.id, ClassSession).join(ClassSession, ClassSession.id == AttendanceRequest.session_id).filter(
+        AttendanceRequest.request_type == "correction", AttendanceRequest.course_id.in_(teaching_course_ids(db, lecturer_id))).all()
+    return [request_id for request_id, lesson in rows if responsible_for_class(db, lecturer_id, lesson)]
 
 
 def inbox_counts(db, user):

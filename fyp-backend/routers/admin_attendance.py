@@ -15,7 +15,7 @@ from domain.scheduler import calculate_schedule, get_course_group_slots, session
 from utils.timeutil import local_offset
 from db.models import User, Student, Course, CourseStaffAssignment, Enrolment, ClassMeeting, ClassSession, AttendanceRecord, Lecturer
 from utils.security import require_admin
-from domain.attendance import preserve_approved_leave, require_session_enrolment
+from domain.attendance import preserve_approved_leave, require_editable_class, require_session_enrolment
 from domain.attendance_audit import attendance_snapshot, audit_attendance_edit
 from utils.db_helpers import get_or_404
 from schemas import (
@@ -232,6 +232,7 @@ def update_admin_attendance(
         raise HTTPException(status_code=400, detail="Invalid status. Must be 'present' or 'absent'.")
 
     session = _session_of(db, _scoped_course(db, current_user, programme_id, course_id), session_id)
+    require_editable_class(session)
     get_or_404(db, Student, student_id, "Student")
     # Same rule the lecturer override enforces. Being an admin is authority over WHOSE
     # register you may edit, not licence to invent a record for a student who never

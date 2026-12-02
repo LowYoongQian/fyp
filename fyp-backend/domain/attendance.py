@@ -27,6 +27,12 @@ def attendance_status(status):
     return "leave" if status == "mc_approved" else status
 
 
+def require_editable_class(session):
+    """Manual attendance changes (staff and admin) only for a class that is open or has been held."""
+    if session.status not in ("open", "completed"):
+        raise HTTPException(409, "Attendance can only be changed for an open or completed class")
+
+
 def preserve_approved_leave(record):
     if record and record.status in APPROVED_LEAVE_STATUSES:
         raise HTTPException(409, "This attendance record is covered by approved medical leave")
