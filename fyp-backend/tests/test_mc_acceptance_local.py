@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socket
 import subprocess
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from sqlalchemy import delete, or_
+from sqlalchemy import Integer, delete, or_
 from sqlalchemy.engine import make_url
 
 pytestmark = pytest.mark.skipif(
@@ -24,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture(scope="module")
 def server():
     url = make_url(os.environ["DATABASE_URL"])
-    assert url.host == "127.0.0.1" and url.port == 56422 and url.database == "postgres"
+    assert url.host == "127.0.0.1" and url.port == 56422 and re.fullmatch(r"qa_migration_[0-9a-f]{12}", url.database)
     assert os.environ["SUPABASE_URL"] == "http://127.0.0.1:56421"
     from db.database import engine
     from sqlalchemy import text
@@ -164,8 +165,13 @@ def scenario(server):
                     json={"prefixes": paths},
                 )
                 response.raise_for_status()
+                for path in paths:
+                    gone = httpx.get(os.environ["SUPABASE_URL"] + f"/storage/v1/object/medical-leave/{path}", headers=headers)
+                    assert gone.status_code in (400, 404), (path, gone.status_code)
             for table in reversed(Base.metadata.sorted_tables):
-                columns = [c for c in table.c if c.name == "id" or c.foreign_keys]
+                # Synthetic ids are UUID strings; an integer id/FK column can never hold one (and PostgreSQL rejects the
+                # integer = varchar comparison), so only id/FK columns of other types are matched.
+                columns = [c for c in table.c if (c.name == "id" or c.foreign_keys) and not isinstance(c.type, Integer)]
                 if columns:
                     db.execute(delete(table).where(or_(*(c.in_(ids) for c in columns))))
             db.commit()

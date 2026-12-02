@@ -63,7 +63,7 @@ Docker's default published-port binding may be broader than loopback: use this s
 
 `backend-smoke` creates a **new** `qa_migration_<random 12 hex>` database with marker `FYP SYNTHETIC MIGRATION REPLAY ONLY`, creates the required extensions schema, and runs real Alembic `upgrade head`. It then executes the existing 13 cases for empty/legacy migration replay, face-evidence projection, course CRUD and runtime overlap. The route fixture rolls back endpoint writes; each migration fixture creates its own database. Nothing clears an existing database. Fresh and marked databases are retained for diagnosis.
 
-`storage-smoke` runs the two existing real React/HTTP/Storage flows (MC and Feedback). Its separate root `postgres` database must have marker `FYP SYNTHETIC STORAGE QA ONLY`; a fresh root can be marked only when it has no existing application users table or other database marker. Existing unmarked databases are refused. This functional Storage fixture uses current ORM table creation; it is **not** the evidence for migration replay. Only document AI is controlled; actual cloud AI and mail are disabled. Local Supabase keys are read in memory and are not printed or saved by the runner.
+`storage-smoke` runs the two existing real React/HTTP/Storage flows (MC and Feedback). Each run creates a **new** `qa_migration_<random 12 hex>` database at the current Alembic head (as `backend-smoke` does) and relabels it `FYP SYNTHETIC STORAGE QA ONLY`; the Storage tests refuse any other database. The root `postgres` database is no longer used (it was built with ORM table creation and fell behind the schema, FQA-05). Only document AI is controlled; actual cloud AI and mail are disabled. Local Supabase keys are read in memory and are not printed or saved by the runner.
 
 For an explicitly requested full rerun, use:
 
@@ -72,7 +72,9 @@ python qa/run.py backend
 python qa/run.py storage
 ```
 
-These execute 162 core cases and 6 opt-in Storage cases separately. Plain pytest without the Storage flags skips those opt-in cases; never describe such a run as all 168 passing. The full commands are available for future use; preparing this checkout does not imply they were rerun now.
+These execute 162 core cases and 6 opt-in Storage cases separately.
+
+`python qa/run.py at-risk` runs the opt-in At-Risk PostgreSQL tests (`test_at_risk_phase1.py`, `test_at_risk_ml_v2.py`, `test_enrolment_authorization.py`) on a **new** `qa_migration_*` database at the current Alembic head, relabelled `FYP AT-RISK PHASE 1 SYNTHETIC ONLY`, with `RUN_AT_RISK_POSTGRES=1`. It replaces the old 127.0.0.1:55432 container, which Windows can refuse to bind (FQA-06). Plain pytest without the Storage flags skips those opt-in cases; never describe such a run as all 168 passing. The full commands are available for future use; preparing this checkout does not imply they were rerun now.
 
 To stop only QA containers, preserving volumes and databases:
 

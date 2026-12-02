@@ -21,31 +21,27 @@ def pytest(files, env, extra=()):
 
 
 def storage_env(env):
-    from sqlalchemy import create_engine, inspect, text
+    """Real local Storage + a NEW qa_migration_* database at the current Alembic head (FQA-05: the old root `postgres`
+    fixture was built by create_all, which never adds new columns, so the backend refused it). Never resets anything."""
+    from sqlalchemy import create_engine, text
     data = local_supabase()
-    env.update(DATABASE_URL=data['DB_URL'].replace('postgresql://', 'postgresql+psycopg://'),
-               SUPABASE_URL=data['API_URL'], SUPABASE_SERVICE_ROLE_KEY=data['SERVICE_ROLE_KEY'],
+    env.update(SUPABASE_URL=data['API_URL'], SUPABASE_SERVICE_ROLE_KEY=data['SERVICE_ROLE_KEY'],
                SUPABASE_SECRET_KEY=data.get('SECRET_KEY', ''), RUN_LOCAL_MC='1', RUN_LOCAL_FEEDBACK='1',
                ALLOWED_ORIGINS='http://127.0.0.1:5179,http://127.0.0.1:5183',
                MC_PLAYWRIGHT_ROOT=str(ROOT / 'qa/node_modules'))
+    name = new_database(env)   # fresh, marked, `alembic upgrade head`; sets DATABASE_URL
     engine = create_engine(env['DATABASE_URL'])
     try:
-        with engine.begin() as conn:
-            marker = conn.scalar(text("SELECT shobj_description(oid,'pg_database') FROM pg_database WHERE datname=current_database()"))
-            if marker != 'FYP SYNTHETIC STORAGE QA ONLY':
-                if marker is not None or inspect(conn).has_table('users'):
-                    raise RuntimeError('Refusing to adopt or relabel an existing unmarked database')
-                conn.execute(text("COMMENT ON DATABASE postgres IS 'FYP SYNTHETIC STORAGE QA ONLY'"))
+        with engine.begin() as conn:   # the opt-in Storage tests accept only this marker
+            conn.execute(text(f"COMMENT ON DATABASE {name} IS 'FYP SYNTHETIC STORAGE QA ONLY'"))
     finally:
         engine.dispose()
-    # Functional Storage fixture, separate from real migration replay tests.
-    run([sys.executable, '-c', 'from db.models import Base; from db.database import engine; Base.metadata.create_all(engine)'], cwd=BACKEND, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('task', choices=['smoke', 'backend-smoke', 'backend', 'storage-smoke', 'storage',
-        'collect', 'flutter', 'analyze', 'build-web', 'build-android', 'web-cache', 'serve-accounts',
+        'at-risk', 'collect', 'flutter', 'analyze', 'build-web', 'build-android', 'web-cache', 'serve-accounts',
         'session-api', 'setup-session', 'cross-web', 'login-api', 'android', 'start', 'stop'])
     parser.add_argument('--device', default='emulator-5554')
     parser.add_argument('--test', choices=['history_mapping', 'account_isolation', 'cache_upgrade', 'cache_v4_upgrade', 'login', 'attendance', 'offline_account'], default='cache_v4_upgrade')
@@ -77,6 +73,16 @@ def main():
         storage_env(env)
         extra = ['-k', 'test_playwright_mc_workflow or test_browser_submission_and_admin_reply'] if args.task.endswith('smoke') else []
         pytest(['test_mc_acceptance_local.py', 'test_feedback_local.py'], env, extra)
+    elif args.task == 'at-risk':
+        # FQA-06: the At-Risk PostgreSQL tests on a NEW qa_migration_* database (Windows reserves the old 55432 port).
+        from sqlalchemy import create_engine, text
+        name = new_database(env)
+        engine = create_engine(env['DATABASE_URL'], isolation_level='AUTOCOMMIT')
+        with engine.connect() as conn:   # the marker the At-Risk fixtures require
+            conn.execute(text(f"COMMENT ON DATABASE {name} IS 'FYP AT-RISK PHASE 1 SYNTHETIC ONLY'"))
+        engine.dispose()
+        env['RUN_AT_RISK_POSTGRES'] = '1'
+        pytest(['test_at_risk_phase1.py', 'test_at_risk_ml_v2.py', 'test_enrolment_authorization.py'], env)
     elif args.task == 'collect':
         pytest(CORE + ['test_mc_acceptance_local.py', 'test_feedback_local.py'], env, ['--collect-only'])
     elif args.task in ('flutter', 'analyze'):

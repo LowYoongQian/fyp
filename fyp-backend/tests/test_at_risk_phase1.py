@@ -26,6 +26,23 @@ from utils.security import require_lecturer
 from utils.timeutil import campus_now, local_offset
 
 
+def _alembic_head():
+    """The schema these tests run against: the current Alembic head (FQA-06: was pinned to e65f4d09a321, which later
+    migrations superseded; that historical evidence is reproducible from its own commit)."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    return ScriptDirectory.from_config(Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))).get_current_head()
+
+
+def _phase1_source(url):
+    """The historical container (127.0.0.1:55432/fyp_qa) or, where Windows reserves 55432 (FQA-06), a fresh
+    qa_migration_* database on the synthetic 56422 QA stack; either must carry the At-Risk Phase 1 marker."""
+    import re
+    historical = (url.host, url.port, url.database) == ('127.0.0.1', 55432, 'fyp_qa')
+    synthetic = url.host == '127.0.0.1' and url.port == 56422 and bool(re.fullmatch(r'qa_migration_[0-9a-f]{12}', url.database or ''))
+    assert historical or synthetic, (url.host, url.port, url.database)
+
+
 @pytest.fixture
 def migration_db():
     if os.environ.get("RUN_AT_RISK_POSTGRES") != "1":
@@ -33,7 +50,7 @@ def migration_db():
     with SessionLocal() as db:
         assert db.scalar(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=current_database()")) == 'FYP AT-RISK PHASE 1 SYNTHETIC ONLY'
         source = db.get_bind().url
-    assert (source.host, source.port, source.database) == ('127.0.0.1', 55432, 'fyp_qa')
+    _phase1_source(source)
     name = f"fyp_risk_migration_{uuid4().hex[:12]}"
     control = create_engine(source, isolation_level='AUTOCOMMIT')
     with control.connect() as db:
@@ -62,7 +79,7 @@ def test_fresh_migration_installs_restricted_plan_and_queue(migration_db):
     migrate('upgrade', 'head')
     migrate('upgrade', 'head')
     with engine.connect() as db:
-        assert db.scalar(text('SELECT version_num FROM alembic_version')) == 'e65f4d09a321'
+        assert db.scalar(text('SELECT version_num FROM alembic_version')) == _alembic_head()
         for table in ('teaching_rule_versions', 'teaching_plans', 'risk_updates', 'risk_score_history'):
             assert db.scalar(text('SELECT relrowsecurity FROM pg_class WHERE relname=:table'), {'table': table})
             assert not db.scalar(text("SELECT has_table_privilege('anon', :table, 'SELECT')"), {'table': table})
@@ -183,7 +200,8 @@ def offering(monkeypatch):
         pytest.skip("Requires the isolated migrated Phase 1 PostgreSQL database")
     with SessionLocal() as db:
         assert db.scalar(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=current_database()")) == 'FYP AT-RISK PHASE 1 SYNTHETIC ONLY'
-        assert db.scalar(text("SELECT version_num FROM alembic_version")) == 'e65f4d09a321'
+        _phase1_source(db.get_bind().url)
+        assert db.scalar(text("SELECT version_num FROM alembic_version")) == _alembic_head()
         marker = uuid4().hex[:7]
         programme = Programme(name=f"Synthetic {marker}", code=marker)
         db.add(programme)

@@ -1,6 +1,7 @@
 """Real local database/storage acceptance; synthetic accounts only."""
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -16,7 +17,7 @@ pytestmark = pytest.mark.skipif(os.getenv('RUN_LOCAL_FEEDBACK') != '1', reason='
 
 @pytest.fixture
 def scenario():
-    assert os.environ['DATABASE_URL'] == 'postgresql+psycopg://postgres:postgres@127.0.0.1:56422/postgres'
+    assert re.fullmatch(r'postgresql\+psycopg://postgres:postgres@127\.0\.0\.1:56422/qa_migration_[0-9a-f]{12}', os.environ['DATABASE_URL'])
     assert os.environ['SUPABASE_URL'] == 'http://127.0.0.1:56421'
     from main import app
     from db.database import SessionLocal
