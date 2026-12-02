@@ -15,7 +15,6 @@ from db.database import get_db
 from db.models import (
     Alert,
     Announcement,
-    AttendanceRecord,
     ClassMeeting,
     ClassSession,
     Course,
@@ -528,17 +527,6 @@ def get_lecturer_dashboard_summary(
         or 0
     )
 
-    attendance_total, attendance_present = (
-        db.query(
-            func.count(AttendanceRecord.id),
-            func.count(AttendanceRecord.id).filter(AttendanceRecord.status == "present"),
-        )
-        .join(ClassSession, ClassSession.id == AttendanceRecord.session_id)
-        .filter(ClassSession.course_id.in_(course_ids))
-        .one()
-    )
-    attendance_rate = round((attendance_present / attendance_total) * 100, 1) if attendance_total else 0.0
-
     return {
         "profile": {
             "name": lecturer.name,
@@ -552,7 +540,6 @@ def get_lecturer_dashboard_summary(
         "active_sessions": int(active_sessions),
         "my_courses": len(course_ids),
         "roster_classes": int(roster_classes),
-        "overall_attendance_rate": attendance_rate,
     }
 
 
