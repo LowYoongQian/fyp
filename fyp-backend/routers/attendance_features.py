@@ -504,7 +504,10 @@ def create_student_request(body: AttendanceRequestCreate, db: Session = Depends(
 @router.patch("/students/me/attendance-requests/{request_id}/cancel")
 def cancel_student_request(request_id: str, db: Session = Depends(get_db), current_user: User = Depends(require_student)):
     student = require_own_profile(db, Student, current_user.id, "Student")
-    row = db.query(AttendanceRequest).filter(AttendanceRequest.id == request_id, AttendanceRequest.student_id == student.id).first()
+    # Lock like both review routes do, so a cancel and an approval are serialised and the loser sees the winner's status
+    # (FQA-09: an unlocked cancel could overwrite an approval whose attendance credit had just been written).
+    row = db.query(AttendanceRequest).filter(AttendanceRequest.id == request_id,
+                                             AttendanceRequest.student_id == student.id).with_for_update().first()
     if not row:
         raise HTTPException(404, "Request not found")
     if row.status != "pending":
