@@ -17,6 +17,8 @@ from utils.db_helpers import require_own_profile
 from utils.security import require_student
 from utils.timeutil import iso_utc
 
+OUTDATED_FORM = ("This medical leave form is out of date. Refresh the page and submit again: medical leave now covers "
+                 "all your classes between the dates you choose.")
 router = APIRouter(prefix="/students/me/medical-leave", tags=["Medical leave"])
 
 
@@ -46,15 +48,16 @@ def list_medical_leave(db: Session = Depends(get_db), current_user: User = Depen
 
 @router.post("", status_code=201)
 def submit_medical_leave(
-    course_id: str = Form(...), start_date: date = Form(...), end_date: date = Form(...),
+    start_date: date = Form(...), end_date: date = Form(...),
     reason: str = Form(...), proof: UploadFile = File(...), db: Session = Depends(get_db),
-    current_user: User = Depends(require_student),
+    current_user: User = Depends(require_student), course_id: str | None = Form(None),
 ):
+    """A date-based application: once an administrator approves it, it covers every course the student is enrolled in."""
+    if course_id:   # the old one-course form; never treat that choice as consent to an all-courses application
+        raise HTTPException(400, OUTDATED_FORM)
     student = require_own_profile(db, Student, current_user.id, "Student")
-    enrolment = db.query(Enrolment).filter(Enrolment.student_id == student.id, Enrolment.course_id == course_id).first()
-    course = db.get(Course, course_id)
-    if not enrolment or not course:
-        raise HTTPException(404, "Enrolled course not found")
+    if not db.query(Enrolment.id).filter(Enrolment.student_id == student.id).first():
+        raise HTTPException(400, "You need an enrolled course before applying for medical leave")
     if end_date < start_date:
         raise HTTPException(400, "End date cannot be before start date")
     clean_reason = reason.strip()
@@ -76,7 +79,7 @@ def submit_medical_leave(
     except Exception as exc:
         raise HTTPException(503, "Upload failed. Try again") from exc
     row = AttendanceRequest(
-        student_id=student.id, course_id=course.id, request_type="leave", reason=clean_reason,
+        student_id=student.id, course_id=None, request_type="leave", reason=clean_reason,
         start_date=start_date, end_date=end_date, proof_path=path,
         proof_file_name=os.path.basename((proof.filename or f"medical-proof{extension}").replace("\\", "/")).replace('"', "")[:255],
         proof_mime_type=mime_type, proof_size=len(data),
@@ -95,7 +98,7 @@ def submit_medical_leave(
             logging.getLogger(__name__).exception("Failed to remove uncommitted medical proof")
         raise
     db.refresh(row)
-    return serialize(row, course, enrolment.class_group)
+    return serialize(row, None, "")
 
 
 @router.get("/page")

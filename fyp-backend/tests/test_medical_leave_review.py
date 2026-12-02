@@ -225,8 +225,9 @@ def test_submitted_mc_is_reviewable_and_student_sees_approval_and_credited_rate(
     uploaded = {}
     monkeypatch.setattr(medical_leave, "upload_private_document", lambda path, data, mime: uploaded.update({path: data}))
     proof = UploadFile(BytesIO(b"%PDF-test"), filename="proof.pdf", headers=Headers({"content-type": "application/pdf"}))
-    submitted = medical_leave.submit_medical_leave(course.id, today, today + timedelta(days=1),
-        "Medical leave for recovery", proof, db, user)
+    # Finalized rule ML-3: a date-based application (no course) covers every enrolled class in the period.
+    submitted = medical_leave.submit_medical_leave(today, today + timedelta(days=1),
+        "Medical leave for recovery", proof, db, user, course_id=None)
     assert uploaded
     reports = admin_reports.get_mc_reports("Pending", db, admin)
     assert reports[0]["id"] == submitted["id"]

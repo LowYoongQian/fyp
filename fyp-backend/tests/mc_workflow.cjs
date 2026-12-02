@@ -49,7 +49,7 @@ const expectedRate = decision === 'approved' ? 100 : 50;
     const request=await response.json();
     admin=await account('admin','/admin/reports/medical-leave');
     const a=admin.page;
-    const row=a.getByRole('row').filter({hasText:data.course_code});
+    const row=a.locator(`[data-notice-record="${request.id}"]`); // date-based leave (ML-3) has no course code to match
     await row.getByRole('button',{name:'Inspect MC Proof'}).click();
     await expect(a.getByAltText('Medical Certificate Proof')).toBeVisible();
     await expect.poll(()=>a.getByAltText('Medical Certificate Proof').evaluate(el=>el.complete&&el.naturalWidth>0)).toBe(true);

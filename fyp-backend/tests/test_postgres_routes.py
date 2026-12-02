@@ -760,7 +760,7 @@ def test_medical_leave_http_keeps_document_and_review_private(pg, monkeypatch):
     monkeypatch.setattr(admin_reports, 'download_private_document', contents.__getitem__)
     today = str(campus_now().date())
     path = '/students/me/medical-leave'
-    data = {'course_id': course['id'], 'start_date': today, 'end_date': today, 'reason': 'Synthetic medical leave'}
+    data = {'start_date': today, 'end_date': today, 'reason': 'Synthetic medical leave'}  # ML-3: date-based, no course
     doc = b'%PDF-synthetic-proof'
     response = pg[1].post(path, headers=pg[2]['owner'], data=data, files={'proof': ('qa.pdf', doc, 'application/pdf')})
     assert response.status_code == 201

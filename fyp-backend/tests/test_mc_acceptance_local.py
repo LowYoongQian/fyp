@@ -199,8 +199,7 @@ def test_http_mc_result_and_actual_student_rate(
         r = c.post(
             "/students/me/medical-leave",
             headers=student,
-            data={
-                "course_id": scenario["course_id"],
+            data={  # ML-3: date-based, no course
                 "start_date": scenario["today"],
                 "end_date": scenario["tomorrow"],
                 "reason": "Medical recovery test",
