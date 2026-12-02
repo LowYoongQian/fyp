@@ -179,6 +179,19 @@ def _notify_course_people(db: Session, lesson: ClassSession, kind: str, title: s
         )
 
 
+# Must not contain the phrases the installed app maps to "Already Checked In" or face errors
+# (fyp_flutter/lib/services/student_errors.dart), so the student sees this text as-is.
+MARKED_ABSENT = "Staff have already marked you absent for this class. Contact your lecturer to correct it."
+
+
+def reject_existing_record(record) -> None:
+    if record is None:
+        return
+    if record.status == "absent":
+        raise HTTPException(status_code=400, detail=MARKED_ABSENT)
+    raise HTTPException(status_code=400, detail="You have already registered attendance for this session")
+
+
 def _audit_class_action(db: Session, user: User, action: str, lesson: ClassSession, details: str) -> None:
     log_audit_event(
         db, user_id=str(user.id), user_name=user.profile_name or user.email,
@@ -589,8 +602,7 @@ def create_checkin_challenge(id: str, db: Session = Depends(get_db), current_use
     session = require_open_checkin(db, id)
     student = require_own_profile(db, Student, current_user.id, "Student")
     require_session_enrolment(db, session, student.id, status_code=403)
-    if db.query(AttendanceRecord).filter(AttendanceRecord.student_id == student.id, AttendanceRecord.session_id == id).first():
-        raise HTTPException(400, "You have already registered attendance for this session")
+    reject_existing_record(db.query(AttendanceRecord).filter(AttendanceRecord.student_id == student.id, AttendanceRecord.session_id == id).first())
     if session.scheduled_start is None or session.scheduled_end is None:
         validate_student_checkin(db, session.course_id, session.class_group, campus_now())
     return issue_challenge(db, student.id, id)
@@ -613,8 +625,7 @@ def student_check_in(id: str, body: AttendanceSubmit, request: Request, db: Sess
         AttendanceRecord.student_id == student.id,
         AttendanceRecord.session_id == id
     ).first()
-    if existing_record:
-        raise HTTPException(status_code=400, detail="You have already registered attendance for this session")
+    reject_existing_record(existing_record)
 
     cfg = get_settings(db)
     # Legacy rows have no stored bounds, so retain their weekly timetable validator.
