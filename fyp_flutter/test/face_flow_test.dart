@@ -6,14 +6,14 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import '../lib/main.dart';
-import '../lib/screens/student/face_scanner_screen.dart';
-import '../lib/services/save_activity.dart';
-import '../lib/services/student_errors.dart';
-import '../lib/screens/system/settings_screen.dart';
-import '../lib/screens/student/face_registration_required.dart';
-import '../lib/screens/student/student_dashboard_screen.dart';
-import '../lib/widgets/check_in_success_dialog.dart';
+import 'package:fyp_flutter/main.dart';
+import 'package:fyp_flutter/screens/student/face_scanner_screen.dart';
+import 'package:fyp_flutter/services/save_activity.dart';
+import 'package:fyp_flutter/services/student_errors.dart';
+import 'package:fyp_flutter/screens/system/settings_screen.dart';
+import 'package:fyp_flutter/screens/student/face_registration_required.dart';
+import 'package:fyp_flutter/screens/student/student_dashboard_screen.dart';
+import 'package:fyp_flutter/widgets/check_in_success_dialog.dart';
 
 void main() {
   setUpAll(() => GoogleFonts.config.allowRuntimeFetching = false);
