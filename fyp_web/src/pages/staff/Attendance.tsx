@@ -5,6 +5,7 @@ import { apiService, clearApiCache } from '../../services/api';
 import type { Course, ActiveSession } from '../../services/api';
 import { Search, Calendar, ChevronDown, Check, AlertTriangle, X, ChevronLeft, ChevronRight } from 'lucide-react';
 import { swalError } from '../../utils/swal';
+import { apiErrorMessage } from '../../utils/apiError';
 
 interface DailyAttendanceRecord {
   studentId: number | string;
@@ -339,7 +340,7 @@ export const Attendance: React.FC = () => {
       console.error("Failed to override attendance present:", err);
       if (attendanceMutationVersions.current.get(mutationKey) === mutationVersion) {
         setRecords(prev => prev.map(record => String(record.studentId) === mutationKey ? previousRecord : record));
-        swalError('Save failed', 'Attendance was restored.');
+        swalError('Save failed', `${apiErrorMessage(err, 'The change could not be saved.')} Attendance was restored.`);
       }
     } finally {
       if (attendanceMutationVersions.current.get(mutationKey) === mutationVersion) {
@@ -374,7 +375,7 @@ export const Attendance: React.FC = () => {
       console.error("Failed to override attendance absent:", err);
       if (attendanceMutationVersions.current.get(mutationKey) === mutationVersion) {
         setRecords(prev => prev.map(record => String(record.studentId) === mutationKey ? previousRecord : record));
-        swalError('Save failed', 'Attendance was restored.');
+        swalError('Save failed', `${apiErrorMessage(err, 'The change could not be saved.')} Attendance was restored.`);
       }
     } finally {
       if (attendanceMutationVersions.current.get(mutationKey) === mutationVersion) {
