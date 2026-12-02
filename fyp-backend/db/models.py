@@ -393,6 +393,9 @@ class AttendanceRequest(Base):
     __table_args__ = (
         CheckConstraint("request_type IN ('leave', 'correction')", name="ck_attendance_request_type"),
         CheckConstraint("status IN ('pending', 'approved', 'rejected', 'cancelled')", name="ck_attendance_request_status"),
+        # NULL course = a date-based medical leave period covering every course the student is enrolled in.
+        CheckConstraint("course_id IS NOT NULL OR (request_type = 'leave' AND session_id IS NULL "
+                        "AND start_date IS NOT NULL AND end_date IS NOT NULL)", name="ck_attendance_request_scope"),
         Index("ix_attendance_requests_student_created", "student_id", "created_at"),
         Index("ix_attendance_requests_course_status", "course_id", "status"),
         Index("ix_medical_page", "created_at", "id"),
@@ -401,7 +404,7 @@ class AttendanceRequest(Base):
 
     id               = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
     student_id       = Column(UUID(as_uuid=False), ForeignKey("students.id", ondelete="CASCADE"), nullable=False)
-    course_id        = Column(UUID(as_uuid=False), ForeignKey("courses.id", ondelete="CASCADE"), nullable=False)
+    course_id        = Column(UUID(as_uuid=False), ForeignKey("courses.id", ondelete="CASCADE"), nullable=True)
     session_id       = Column(UUID(as_uuid=False), ForeignKey("class_sessions.id", ondelete="SET NULL"), nullable=True, index=True)
     request_type     = Column(String, nullable=False)
     reason           = Column(Text, nullable=False)

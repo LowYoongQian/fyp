@@ -40,6 +40,7 @@ from utils.db_helpers import get_or_404
 from utils.security import require_admin, require_student
 from utils.timeutil import iso_utc
 
+ALL_COURSES = "All courses"   # a date-based medical leave application (no single course)
 router = APIRouter(prefix="/admin/reports", tags=["Admin Reports"])
 student_router = APIRouter(prefix="/students/me/feedback", tags=["Student Feedback"])
 
@@ -95,7 +96,7 @@ class MCReportResponse(BaseModel):
     student_name: str
     student_code: str
     course_name: str
-    course_code: str
+    course_code: Optional[str] = None   # None for a date-based (all-courses) application
     mc_proof_url: Optional[str] = None
     timestamp: datetime
     status: str
@@ -227,14 +228,14 @@ def admin_mc_page(filters: RecordFilters = Depends(), db: Session = Depends(get_
     ).join(Course, ClassSession.course_id == Course.id).where(
         AttendanceRecord.mc_proof_url.isnot(None) | AttendanceRecord.status.in_(["mc_pending", "mc_approved", "mc_rejected"]))
     requests = select(AttendanceRequest.id, literal("request"), AttendanceRequest.student_id,
-        Student.name, Student.student_code, Course.course_name, Course.course_code,
+        Student.name, Student.student_code, func.coalesce(Course.course_name, ALL_COURSES), Course.course_code,
         cast(literal(None), String), AttendanceRequest.created_at,
         case((AttendanceRequest.status == "approved", "Approved"),
              (AttendanceRequest.status == "rejected", "Rejected"),
              (AttendanceRequest.status == "cancelled", "Cancelled"), else_="Pending"),
         AttendanceRequest.reviewer_note, cast(AttendanceRequest.start_date, String), cast(AttendanceRequest.end_date, String),
         AttendanceRequest.reason, AttendanceRequest.proof_file_name, AttendanceRequest.proof_mime_type,
-    ).join(Student, AttendanceRequest.student_id == Student.id).join(Course, AttendanceRequest.course_id == Course.id
+    ).join(Student, AttendanceRequest.student_id == Student.id).outerjoin(Course, AttendanceRequest.course_id == Course.id
     ).where(AttendanceRequest.request_type == "leave", AttendanceRequest.proof_path.isnot(None))
     reports = attendance.union_all(requests).subquery()
     query = db.query(reports)
@@ -374,7 +375,7 @@ def get_mc_reports(
         })
     requests = db.query(AttendanceRequest, Student, Course).join(
         Student, Student.id == AttendanceRequest.student_id,
-    ).join(Course, Course.id == AttendanceRequest.course_id).filter(
+    ).outerjoin(Course, Course.id == AttendanceRequest.course_id).filter(
         AttendanceRequest.request_type == "leave", AttendanceRequest.proof_path.isnot(None),
     )
     if status and status != "All":
@@ -383,7 +384,7 @@ def get_mc_reports(
         reports.append({
             "id": row.id, "source": "request", "student_id": student.id,
             "student_name": student.name, "student_code": student.student_code,
-            "course_name": course.course_name, "course_code": course.course_code,
+            "course_name": course.course_name if course else ALL_COURSES, "course_code": course.course_code if course else None,
             "timestamp": iso_utc(row.created_at), "status": row.status.title(),
             "start_date": row.start_date.isoformat() if row.start_date else None,
             "end_date": row.end_date.isoformat() if row.end_date else None,

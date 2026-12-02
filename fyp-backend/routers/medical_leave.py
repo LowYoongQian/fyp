@@ -9,11 +9,10 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 
 from db.database import get_db
-from db.models import AttendanceRequest, Course, CourseStaffAssignment, Enrolment, Lecturer, Student, User
+from db.models import AttendanceRequest, Course, Enrolment, Student, User
 from integrations.medical_leave import ALLOWED_TYPES, delete_private_document, download_private_document, has_valid_signature, upload_private_document
 from domain.record_pages import RecordFilters, status_counts
 from domain.notification_inbox import notify_administrators
-from routers.attendance_features import add_notification
 from utils.db_helpers import require_own_profile
 from utils.security import require_student
 from utils.timeutil import iso_utc
@@ -21,10 +20,11 @@ from utils.timeutil import iso_utc
 router = APIRouter(prefix="/students/me/medical-leave", tags=["Medical leave"])
 
 
-def serialize(row: AttendanceRequest, course: Course, group: str) -> dict:
+def serialize(row: AttendanceRequest, course: Course | None, group: str) -> dict:
+    # No course = a date-based application covering every enrolled course.
     return {
-        "id": row.id, "course_id": row.course_id, "course_code": course.course_code,
-        "course_name": course.course_name, "class_group": group,
+        "id": row.id, "course_id": row.course_id, "course_code": course.course_code if course else None,
+        "course_name": course.course_name if course else "All courses", "class_group": group,
         "start_date": row.start_date.isoformat() if row.start_date else None,
         "end_date": row.end_date.isoformat() if row.end_date else None,
         "reason": row.reason, "file_name": row.proof_file_name,
@@ -37,11 +37,11 @@ def serialize(row: AttendanceRequest, course: Course, group: str) -> dict:
 @router.get("")
 def list_medical_leave(db: Session = Depends(get_db), current_user: User = Depends(require_student)):
     student = require_own_profile(db, Student, current_user.id, "Student")
-    rows = db.query(AttendanceRequest, Course, Enrolment).join(Course, Course.id == AttendanceRequest.course_id).join(
+    rows = db.query(AttendanceRequest, Course, Enrolment).outerjoin(Course, Course.id == AttendanceRequest.course_id).outerjoin(
         Enrolment, (Enrolment.course_id == AttendanceRequest.course_id) & (Enrolment.student_id == student.id)
     ).filter(AttendanceRequest.student_id == student.id, AttendanceRequest.request_type == "leave",
              AttendanceRequest.proof_path.isnot(None)).order_by(AttendanceRequest.created_at.desc()).all()
-    return [serialize(row, course, enrolment.class_group) for row, course, enrolment in rows]
+    return [serialize(row, course, enrolment.class_group if enrolment else "") for row, course, enrolment in rows]
 
 
 @router.post("", status_code=201)
@@ -84,12 +84,6 @@ def submit_medical_leave(
     try:
         db.add(row)
         db.flush()
-        staff_ids = {course.lecturer_id} if course.lecturer_id else set()
-        staff_ids.update(a.lecturer_id for a in db.query(CourseStaffAssignment).filter(CourseStaffAssignment.course_id == course.id).all())
-        for lecturer in db.query(Lecturer).filter(Lecturer.id.in_(staff_ids)).all() if staff_ids else []:
-            add_notification(db, lecturer.user_id, "attendance_request", "New medical leave",
-                             f"{student.name} submitted medical leave for {course.course_code}.",
-                             f"request:{row.id}:submitted", {"request_id": row.id})
         notify_administrators(db, "medical_submission", "New medical leave request",
             f"{student.name} submitted a medical leave request.", f"medical:{row.id}:submitted", {"request_id": row.id})
         db.commit()
@@ -112,7 +106,7 @@ def medical_leave_page(filters: RecordFilters = Depends(), db: Session = Depends
     stats = status_counts(base, AttendanceRequest.status)
     group = select(Enrolment.class_group).where(Enrolment.student_id == student.id,
         Enrolment.course_id == AttendanceRequest.course_id).order_by(Enrolment.id).limit(1).scalar_subquery()
-    query = base.with_entities(AttendanceRequest, Course, group).join(Course, Course.id == AttendanceRequest.course_id)
+    query = base.with_entities(AttendanceRequest, Course, group).outerjoin(Course, Course.id == AttendanceRequest.course_id)
     if filters.status != "All":
         query = query.filter(AttendanceRequest.status == filters.status.lower())
     query = filters.apply(query, AttendanceRequest.created_at, [Course.course_name, Course.course_code,

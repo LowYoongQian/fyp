@@ -1,7 +1,9 @@
 """Apply approved leave without replacing actual attendance or unrelated classes."""
 import json
+from datetime import datetime, time, timedelta
 
 from fastapi import HTTPException
+from sqlalchemy import and_, func, or_
 
 from db.models import (
     AttendanceRecord,
@@ -43,8 +45,11 @@ def apply_approved_medical_leave(db, session):
     if session.status != "completed" or not start:
         return
     class_date = (start + local_offset()).date()
+    enrolled = db.query(Enrolment.student_id).filter(Enrolment.course_id == session.course_id)
     requests = db.query(AttendanceRequest).filter(
-        AttendanceRequest.course_id == session.course_id,
+        # A course-specific (legacy) application covers only its course; a date-based one (NULL course) covers every course.
+        or_(AttendanceRequest.course_id == session.course_id,
+            and_(AttendanceRequest.course_id.is_(None), AttendanceRequest.student_id.in_(enrolled))),
         AttendanceRequest.request_type == "leave",
         AttendanceRequest.status == "approved",
         AttendanceRequest.session_id.is_(None),
@@ -82,15 +87,25 @@ def review_attendance_request(db, row, decision, reviewer_id, note):
                     db.add(record)
                 record.status, record.method = "present", f"staff_override:{reviewer_id}"
         elif row.start_date and row.end_date:
-            for session in db.query(ClassSession).filter(
-                ClassSession.course_id == row.course_id, ClassSession.status == "completed",
-            ).all():
+            sessions = db.query(ClassSession).filter(ClassSession.status == "completed")
+            if row.course_id:   # legacy course-specific application: never wider than its course
+                sessions = sessions.filter(ClassSession.course_id == row.course_id)
+            else:   # date-based: completed classes of every enrolled course near the period (exact campus date checked per class)
+                sessions = sessions.filter(
+                    ClassSession.course_id.in_(db.query(Enrolment.course_id).filter(Enrolment.student_id == row.student_id)),
+                    func.coalesce(ClassSession.scheduled_start, ClassSession.opened_at).between(
+                        datetime.combine(row.start_date, time.min) - timedelta(days=1),
+                        datetime.combine(row.end_date, time.max) + timedelta(days=1)))
+            # Same lock order as the background sync (class id), so the two never deadlock; one commit by the caller.
+            for session in sessions.order_by(ClassSession.id).with_for_update().all():
                 apply_approved_medical_leave(db, session)
-    student, course = db.get(Student, row.student_id), db.get(Course, row.course_id)
+    student = db.get(Student, row.student_id)
+    course = db.get(Course, row.course_id) if row.course_id else None
+    scope = course.course_code if course else f"{row.start_date:%d %b %Y} to {row.end_date:%d %b %Y}"
     if student.user_id:
         db.add(UserNotification(
             user_id=student.user_id, kind="request_decision", title=f"Request {decision}",
-            body=f"Your {row.request_type} request for {course.course_code} was {decision}.",
+            body=f"Your {row.request_type} request for {scope} was {decision}.",
             dedupe_key=f"request:{row.id}:{decision}",
             payload=json.dumps({"request_id": row.id}),
         ))

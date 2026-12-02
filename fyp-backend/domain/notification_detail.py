@@ -77,7 +77,7 @@ def _session_item(db, session, course):
 def _request_item(row, course, student, viewer):
     return {
         "id": row.id, "request_type": row.request_type, "status": row.status,
-        "course_code": course.course_code, "course_name": course.course_name,
+        "course_code": course.course_code if course else None, "course_name": course.course_name if course else "All courses",
         # Staff and administrators need to know whose request it is; students only ever see their own.
         "student_name": student.name if student and viewer.role != "student" else None,
         "student_code": student.student_code if student and viewer.role != "student" else None,
@@ -106,8 +106,8 @@ def notification_detail(db, user, notification_id):
     if row.kind in REQUEST_KINDS:
         request_id = _record_id(data, "request_id")
         request = db.get(AttendanceRequest, request_id) if request_id else None
-        course = db.get(Course, request.course_id) if request else None
-        if not request or not course:
+        course = db.get(Course, request.course_id) if request and request.course_id else None
+        if not request or (request.course_id and not course):
             raise HTTPException(404, "This request is no longer available.")
         student = db.get(Student, request.student_id)
         owner_ok = user.role == "student" and student is not None and student.user_id == user.id
