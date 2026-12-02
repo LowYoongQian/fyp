@@ -345,7 +345,6 @@ export interface LecturerDashboardSummary {
   active_sessions: number;
   my_courses: number;
   roster_classes: number;
-  overall_attendance_rate: number;
 }
 
 export interface AnalyticsOverview {

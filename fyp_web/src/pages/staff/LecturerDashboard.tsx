@@ -16,7 +16,6 @@ import type {
   Course,
   ActiveSession,
   SessionAttendanceDetail,
-  StudentAttendance,
   Announcement,
   LecturerDashboardSummary,
   TodayClass,
@@ -503,34 +502,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
     }
   };
 
-  const handleManualMark = (studentId: number | string, currentStatus: string) => {
-    if (!attendanceData) return;
-    
-    const updatedList = attendanceData.attendance_list.map((s): StudentAttendance => {
-      if (s.student_id === studentId) {
-        const nextStatus = currentStatus === 'present' ? 'absent' : 'present';
-        return {
-          ...s,
-          status: nextStatus,
-          marked_at: nextStatus === 'present' ? new Date().toISOString() : null,
-          confidence_score: nextStatus === 'present' ? 1.0 : null,
-        };
-      }
-      return s;
-    });
-
-    setAttendanceData({
-      ...attendanceData,
-      attendance_list: updatedList
-    });
-  };
-
-  // Calculate statistics
-  const presentCount = attendanceData?.attendance_list.filter(s => s.status === 'present').length || 0;
   const totalCount = attendanceData?.attendance_list.length || 0;
-  const rate = totalCount > 0 ? Math.round((presentCount / totalCount) * 100) : 0;
-
-  const displayRate = monitoredSessionId ? rate : (dashboardSummary?.overall_attendance_rate ?? 0);
 
   const noticeView = useOpenRecord(realAnnouncements);
   const announcements = realAnnouncements.map(a => ({
@@ -810,12 +782,6 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
                             <span className="text-slate-400">
                               {student.marked_at ? `Marked: ${new Date(student.marked_at).toLocaleTimeString()}` : 'No record'}
                             </span>
-                            <button
-                              onClick={() => handleManualMark(student.student_id, student.status)}
-                              className="px-2 py-0.5 bg-white hover:bg-slate-50 text-brand-blue border border-slate-200 hover:border-slate-300 rounded-md font-bold transition-all uppercase tracking-wider text-[8px] cursor-pointer"
-                            >
-                              Override
-                            </button>
                           </div>
                         </div>
                       );
@@ -1141,56 +1107,9 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
           </div>
         </div>
 
-        {/* Right Side: Performance circle, active list, announcements (Span 1) */}
+        {/* Right Side: class overview, announcements (Span 1) */}
         <div className="space-y-6">
           
-          {/* Performance Circle Gauge */}
-          <div className="uipro-card bg-white p-5 flex flex-col items-center text-center">
-            <h4 className="text-[10px] font-bold text-slate-400 uppercase tracking-wider self-start pb-2 border-b border-slate-100 w-full text-left">
-              Overall Class Performance
-            </h4>
-            <div className="flex flex-col items-center justify-center p-2 mt-4">
-              {summaryLoading ? (
-                <div className="flex h-[104px] w-36 flex-col items-center justify-center gap-3">
-                  <div className="h-20 w-32 rounded-t-full shimmer-placeholder" />
-                  <div className="h-3 w-28 rounded shimmer-placeholder" />
-                </div>
-              ) : (
-                <>
-              <div className="relative w-36 h-20">
-                {/* semicircle: chord 120 => radius 60, arc length = PI * 60 */}
-                <svg className="w-full h-full" viewBox="0 0 140 80">
-                  <path
-                    d="M 10 72 A 60 60 0 0 1 130 72"
-                    fill="none"
-                    stroke="#E2E8F0"
-                    strokeWidth={8}
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M 10 72 A 60 60 0 0 1 130 72"
-                    fill="none"
-                    stroke="#3B82F6"
-                    strokeWidth={8}
-                    strokeDasharray={188.5}
-                    strokeDashoffset={188.5 * (1 - displayRate / 100)}
-                    strokeLinecap="round"
-                    className="transition-all duration-500 ease-out"
-                  />
-                </svg>
-                <div className="absolute inset-0 flex flex-col items-center justify-end pb-2">
-                  <span className="text-xl font-display font-extrabold text-slate-800">
-                    {(displayRate / 10).toFixed(1)}
-                  </span>
-                  <span className="text-[9px] text-slate-400 font-semibold uppercase tracking-wider">of 10 max LTS</span>
-                </div>
-              </div>
-              <span className="text-[10px] font-bold text-slate-500 mt-3">1st Semester - 2nd Semester</span>
-                </>
-              )}
-            </div>
-          </div>
-
           {/* Compact read-only class overview */}
           <div className="uipro-card min-w-0 bg-white p-5">
             <div className="mb-3 flex items-center justify-between border-b border-slate-200 pb-3">
