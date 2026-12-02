@@ -11,10 +11,11 @@ either axis means unrestricted on that axis.
 """
 from datetime import datetime
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from db.models import Announcement, Course, Lecturer, UserNotification
+from domain.risk_access import may_notify
 from utils.db_helpers import my_course_ids
 from utils.timeutil import iso_utc, utcnow
 
@@ -85,23 +86,35 @@ def visible_announcements(db: Session, role: str, prog_codes, course_codes,
 
 
 def _revoked_course_notices(db: Session, rows) -> set:
-    """Ids of course notices whose lecturer may no longer publish to that course (no longer a lecturer, or removed from the course by an admin).
+    """Ids of course notices whose publisher may no longer address that course and group.
 
-    Checked whenever a notice is delivered, so a scheduled notice does not go out after its lecturer loses the course. Notices by
-    someone without a staff profile (an administrator) are not checked here."""
-    codes_by_creator: dict = {}
+    Checked whenever a notice is delivered, so a scheduled notice does not go out after its publisher loses the course.
+    A notice stays deliverable while its publisher still holds a teaching assignment covering its audience (a Lecture
+    covers "all", otherwise that group), or still meets the earlier rule (designation "lecturer" and assigned to the
+    course), so notices published before 2026-12-02 keep exactly the audience they had. Notices by someone without a
+    staff profile (an administrator) are not checked here."""
+    allowed: dict = {}
     revoked = set()
     for a in rows:
         if a.target_scope != "course" or not a.creator_user_id:
             continue
-        if a.creator_user_id not in codes_by_creator:
-            lecturer = db.query(Lecturer).filter(Lecturer.user_id == a.creator_user_id).first()
-            codes_by_creator[a.creator_user_id] = None if lecturer is None else set() if (lecturer.role or "").strip().lower() != "lecturer" else {
-                code.upper() for (code,) in db.query(Course.course_code).filter(Course.id.in_(my_course_ids(db, lecturer.id))) if code}
-        codes = codes_by_creator[a.creator_user_id]
-        if codes is not None and (a.target_course_code or "").upper() not in codes:
+        key = (a.creator_user_id, (a.target_course_code or "").upper(), a.target_group or "all")
+        if key not in allowed:
+            allowed[key] = _may_still_publish(db, *key)
+        if allowed[key] is False:
             revoked.add(a.id)
     return revoked
+
+
+def _may_still_publish(db: Session, creator_user_id, course_code: str, target_group: str):
+    lecturer = db.query(Lecturer).filter(Lecturer.user_id == creator_user_id).first()
+    if lecturer is None:
+        return None
+    course = db.query(Course).filter(func.upper(Course.course_code) == course_code).first() if course_code else None
+    if course is None:
+        return False
+    earlier_rule = (lecturer.role or "").strip().lower() == "lecturer" and course.id in my_course_ids(db, lecturer.id)
+    return earlier_rule or may_notify(db, lecturer.id, course.id, target_group)
 
 
 def announcement_dict(a) -> dict:

@@ -36,7 +36,7 @@ from domain.scheduler import (
     slots_for_assignment,
 )
 from domain import personal_email, risk_decision
-from domain.risk_access import require_risk_access, scoped_enrolments
+from domain.risk_access import notice_audience, require_risk_access, risk_course_ids, scoped_enrolments
 from domain.risk_service import lock_assessment, recompute_course
 from integrations import resend_mail
 from integrations.announcement_files import ALLOWED_TYPES
@@ -378,21 +378,32 @@ def _owned_announcement(db: Session, announcement_id: str, user_id: str) -> Anno
 def require_course_notice_publisher(
     db: Session = Depends(get_db), current_user: User = Depends(require_lecturer),
 ) -> Lecturer:
-    # The portal role includes tutors; publishing requires the current DB designation.
+    # Any teaching staff account; what it may publish, and to whom, comes from its teaching assignments per course.
     if current_user.role != "lecturer":
-        raise HTTPException(403, "Only lecturers can manage course notices")
-    lecturer = require_own_profile(db, Lecturer, current_user.id, "Staff")
-    if (lecturer.role or "").strip().lower() != "lecturer":
-        raise HTTPException(403, "Only lecturers can manage course notices")
-    return lecturer
+        raise HTTPException(403, "Only teaching staff can manage course notices")
+    return require_own_profile(db, Lecturer, current_user.id, "Staff")
 
 
-def _assigned_course(db: Session, lecturer: Lecturer, course_id: str) -> Course:
-    if course_id not in {str(value) for value in my_course_ids(db, lecturer.id)}:
-        raise HTTPException(403, "You are not assigned to this course")
+def _enrolled_groups(db: Session, course_id: str) -> set:
+    return {value for (value,) in db.query(Enrolment.class_group).filter(Enrolment.course_id == course_id).distinct().all() if value}
+
+
+def _notice_course(db: Session, lecturer: Lecturer, course_id: str, target_group: str) -> Course:
+    """The course, if this person may send a notice there to target_group: "all" needs a Lecture assignment in the course,
+    a group needs a Lecture or an assignment for that group (current semester, active timetable only)."""
+    every, taught = notice_audience(db, lecturer.id, course_id)
+    if not every and not taught:
+        raise HTTPException(403, "You have no teaching assignment in this course")
     course = db.get(Course, course_id)
     if not course:
         raise HTTPException(404, "Course not found")
+    if target_group.lower() == "all":
+        if not every:
+            raise HTTPException(403, "Only a Lecture assignment covers every group; choose a group you teach")
+    elif target_group not in _enrolled_groups(db, course.id):
+        raise HTTPException(400, "Class group not found")
+    elif not every and target_group not in taught:
+        raise HTTPException(403, "You can only notify the groups you teach")
     return course
 
 
@@ -418,12 +429,15 @@ def list_course_announcements(db: Session = Depends(get_db), current_user: User 
 
 @router.get("/me/course-announcement-options")
 def course_announcement_options(db: Session = Depends(get_db), lecturer: Lecturer = Depends(require_course_notice_publisher)):
-    courses = db.query(Course).filter(Course.id.in_(my_course_ids(db, lecturer.id))).all()
+    ids = risk_course_ids(db, lecturer.id)
+    courses = db.query(Course).filter(Course.id.in_(ids)).order_by(Course.course_code).all() if ids else []
     result = []
     for course in courses:
-        groups = [value for (value,) in db.query(Enrolment.class_group).filter(
-            Enrolment.course_id == course.id).distinct().order_by(Enrolment.class_group).all() if value]
-        result.append({"id": course.id, "course_code": course.course_code, "course_name": course.course_name, "groups": groups})
+        every, taught = notice_audience(db, lecturer.id, course.id)
+        groups = sorted(group for group in _enrolled_groups(db, course.id) if every or group in taught)
+        if every or groups:
+            result.append({"id": course.id, "course_code": course.course_code, "course_name": course.course_name,
+                           "groups": groups, "all_groups": every})
     return result
 
 
@@ -553,15 +567,12 @@ def create_course_announcement(
     lecturer: Lecturer = Depends(require_course_notice_publisher),
 ):
     publish_start, publish_end = _naive_utc(publish_start), _naive_utc(publish_end)
-    course = _assigned_course(db, lecturer, course_id)
+    course = _notice_course(db, lecturer, course_id, target_group)
     clean_title, clean_content = title.strip(), content.strip()
     if not clean_title or not clean_content:
         raise HTTPException(400, "Title and message are required")
     if publish_start and publish_end and publish_end <= publish_start:
         raise HTTPException(400, "Expiry must be after publish time")
-    groups = {value for (value,) in db.query(Enrolment.class_group).filter(Enrolment.course_id == course.id).distinct().all() if value}
-    if target_group.lower() != "all" and target_group not in groups:
-        raise HTTPException(400, "Class group not found")
     row = Announcement(title=clean_title, content=clean_content, faculty="Course", department="Academic",
         priority=priority if priority in {"High", "Medium", "Low"} else "Medium",
         publisher=lecturer.name, publish_start=publish_start, publish_end=publish_end,
@@ -609,11 +620,8 @@ def update_course_announcement(
     lecturer: Lecturer = Depends(require_course_notice_publisher),
 ):
     publish_start, publish_end = _naive_utc(publish_start), _naive_utc(publish_end)
-    course = _assigned_course(db, lecturer, course_id)
     row = _owned_announcement(db, announcement_id, current_user.id)
-    groups = {value for (value,) in db.query(Enrolment.class_group).filter(Enrolment.course_id == course.id).distinct().all() if value}
-    if target_group.lower() != "all" and target_group not in groups:
-        raise HTTPException(400, "Class group not found")
+    course = _notice_course(db, lecturer, course_id, target_group)
     if not title.strip() or not content.strip():
         raise HTTPException(400, "Title and message are required")
     if publish_start and publish_end and publish_end <= publish_start:

@@ -69,6 +69,20 @@ def teaches_group(db, lecturer_id, course_id, group):
     ).first() is not None
 
 
+def notice_audience(db, lecturer_id, course_id):
+    """Who a staff member may send a course notice to in one current-semester course, from their active teaching
+    assignments (never the staff designation): (every group?, the groups they teach). A Lecture covers every group."""
+    if str(course_id) not in {str(value) for value in risk_course_ids(db, lecturer_id)}:
+        return False, set()
+    rows = teaching_assignments(db, lecturer_id, [course_id])
+    return any(role == "Lecture" for _, role, _ in rows), {group for _, role, group in rows if role != "Lecture" and group}
+
+
+def may_notify(db, lecturer_id, course_id, target_group):
+    every, groups = notice_audience(db, lecturer_id, course_id)
+    return every if (target_group or "all").lower() == "all" else every or target_group in groups
+
+
 def class_lecturer_id(db, session):
     """The lecturer of the timetable meeting behind a class (a replacement inherits its original's); None if nobody is assigned."""
     from domain.session_sync import source_meeting_id
