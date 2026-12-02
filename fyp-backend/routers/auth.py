@@ -645,8 +645,19 @@ def update_admin_profile(body: AdminProfileUpdateRequest, user: User = Depends(g
     if user.role != "admin":
         raise HTTPException(status_code=403, detail="Only admin can update admin profile")
     
-    user.profile_name = body.name
-    user.email = body.email
-    user.profile_code = body.code
-    db.commit()
-    return {"message": "Admin profile updated successfully"}
+    name, email, code = body.name.strip(), body.email.strip().lower(), body.code.strip()
+    if not (name and email and code):
+        raise HTTPException(status_code=400, detail="Name, email, and ID code are required.")
+    taken = HTTPException(status_code=409, detail="This email is already used by another account.")
+    # Login matches emails ignoring case, so a case variant of someone else's address is a duplicate too.
+    if email != user.email.lower():
+        if db.query(User.id).filter(func.lower(User.email) == email, User.id != user.id).first():
+            raise taken
+        user.email = email   # an unchanged address keeps its stored spelling
+    user.profile_name, user.profile_code = name, code
+    try:
+        db.commit()
+    except IntegrityError:   # a concurrent claim of the same new address lost to the unique constraint
+        db.rollback()
+        raise taken
+    return {"message": "Admin profile updated successfully", "name": name, "email": user.email, "code": code}
