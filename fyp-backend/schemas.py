@@ -170,6 +170,9 @@ class SessionResponse(BaseModel):
     room: Optional[str] = None
     cancel_reason: Optional[str] = None
     replacement_for_session_id: Optional[Any] = None
+    # Class type: the class's own meeting role (Lecture/Tutor/Practical); a replacement reports its original's. None when
+    # no meeting is known (older rows). Optional and additive, so older clients ignore it.
+    role: Optional[str] = None
 
     class Config:
         from_attributes = True

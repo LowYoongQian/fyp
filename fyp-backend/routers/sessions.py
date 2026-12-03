@@ -100,47 +100,124 @@ def require_class_responsibility(db: Session, current_user: User, lesson: ClassS
         raise HTTPException(status_code=403, detail="You can only manage classes you teach")
 
 
-def validate_session_opening(db: Session, course_id: str, class_group: str, now: datetime,
-                             meeting_id: str | None = None):
+def openable_slots(db: Session, course_id: str, class_group: str, now: datetime,
+                   meeting_id: str | None = None) -> list:
+    """Every timetable slot of this course group (or one meeting) that may be opened at `now` (campus time): from one hour
+    before its start until its end. [] when the group has no slot at all; 400 when it has slots but none is openable now."""
     slots = get_course_group_slots(db, course_id, class_group, now.date())
     if meeting_id:
         slots = [slot for slot in slots if str(slot.get("meeting_id")) == str(meeting_id)]
     if not slots:
-        return
-        
-    valid = False
-    slot_descriptions = []
+        return []
+    openable, slot_descriptions = [], []
     current_day = now.strftime("%A")
-    
     for slot in slots:
-        day = slot["day"]
-        start_s = slot["start"]
-        end_s = slot["end"]
-        room = slot["room"]
-        slot_descriptions.append(f"{day} {start_s}-{end_s} in {room}")
-        
-        if day.lower() == current_day.lower():
-            try:
-                start_dt, end_dt = slot_bounds_local(slot, now.date())
-                if slot.get("effective_from") and start_dt - local_offset() < slot["effective_from"]:
-                    continue
-                
-                open_start = start_dt - timedelta(hours=1)
-                
-                if open_start <= now <= end_dt:
-                    valid = True
-                    return slot
-            except (ValueError, TypeError, KeyError) as exc:
-                logging.getLogger(__name__).warning("Invalid timetable for course %s, group %s", course_id, class_group)
-                raise HTTPException(400, "Class time configuration is invalid. Please contact an administrator.") from exc
-                
-    if not valid:
-        slots_str = " or ".join(slot_descriptions)
+        slot_descriptions.append(f"{slot['day']} {slot['start']}-{slot['end']} in {slot['room']}")
+        if slot["day"].lower() != current_day.lower():
+            continue
+        try:
+            start_dt, end_dt = slot_bounds_local(slot, now.date())
+        except (ValueError, TypeError, KeyError) as exc:
+            logging.getLogger(__name__).warning("Invalid timetable for course %s, group %s", course_id, class_group)
+            raise HTTPException(400, "Class time configuration is invalid. Please contact an administrator.") from exc
+        if slot.get("effective_from") and start_dt - local_offset() < slot["effective_from"]:
+            continue
+        if start_dt - timedelta(hours=1) <= now < end_dt:
+            openable.append(slot)
+    if not openable:
         raise HTTPException(
             status_code=400,
-            detail=f"Cannot open session. Class is scheduled for {slots_str}. You can only open the session starting 1 hour before class."
+            detail=f"Cannot open session. Class is scheduled for {' or '.join(slot_descriptions)}. You can only open the session starting 1 hour before class."
         )
-    return None
+    return openable
+
+
+def validate_session_opening(db: Session, course_id: str, class_group: str, now: datetime,
+                             meeting_id: str | None = None):
+    """The first openable slot, or None when the group has no slot (kept for its existing callers and tests)."""
+    slots = openable_slots(db, course_id, class_group, now, meeting_id)
+    return slots[0] if slots else None
+
+
+def _resolve_timetable_slot(db: Session, current_user: User, body: SessionCreate, now_local: datetime) -> dict:
+    """The one class a timetable open request means. With meeting_id it is that meeting. A legacy request (course + group
+    only, from installed apps) is resolved among the caller's own openable classes (an admin's: everyone's): the only one,
+    else the only one already running. Anything still ambiguous is refused (409) so a guess never opens the wrong class."""
+    candidates = openable_slots(db, body.course_id, body.class_group, now_local, body.meeting_id)
+    if not candidates:
+        raise HTTPException(status_code=400, detail="No matching class is scheduled today")
+    if current_user.role != "admin":
+        lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
+        candidates = [slot for slot in candidates if str(slot.get("lecturer_id")) == str(lecturer.id)]
+        if not candidates:
+            raise HTTPException(status_code=403, detail="You can only manage classes you teach")
+    if len(candidates) > 1:
+        running = [slot for slot in candidates
+                   if slot_bounds_local(slot, now_local.date())[0] <= now_local < slot_bounds_local(slot, now_local.date())[1]]
+        if len(running) != 1:
+            raise HTTPException(status_code=409, detail="More than one class matches this group now. Open the class from Today's classes.")
+        candidates = running
+    return candidates[0]
+
+
+def _timetable_class_row(db: Session, slot: dict, local_date) -> ClassSession:
+    """The dated class row for this slot, created as 'scheduled' if missing (race-safe: the (meeting, start) unique
+    constraint keeps one row), returned locked."""
+    start, end = _scheduled_bounds(slot, local_date)
+    find = lambda: db.query(ClassSession).filter(  # noqa: E731
+        ClassSession.meeting_id == slot["meeting_id"], ClassSession.scheduled_start == start,
+    ).populate_existing().with_for_update().first()
+    lesson = find()
+    if lesson is None:
+        try:
+            with db.begin_nested():
+                db.add(ClassSession(course_id=slot["course_id"], meeting_id=slot["meeting_id"],
+                                    scheduled_start=start, scheduled_end=end, status="scheduled", is_open=False,
+                                    class_group="All" if slot["role"] == "Lecture" else slot["class_group"],
+                                    room=slot.get("room"), semester=_semester_for(db, slot["course_id"])))
+        except IntegrityError:
+            pass   # created by a concurrent request a moment earlier
+        lesson = find()
+    return lesson
+
+
+_NOT_OPENABLE = {"cancelled": "This class was cancelled and cannot be opened", "open": "This class is already open",
+                 "completed": "This class has already finished"}
+
+
+def open_class(db: Session, current_user: User, lesson: ClassSession, now: datetime) -> ClassSession:
+    """The one opening rule for every entry point (a Today row, a timetable request, a replacement): responsibility for this
+    exact class, its semester, its status, and its own window (one hour before start until end). Each class opens on its
+    own: another open class of the same group does not block it. `lesson` must be locked by the caller; `now` is UTC."""
+    require_course_access(db, current_user, lesson.course_id, "open this class")
+    require_class_responsibility(db, current_user, lesson)
+    require_semester_date(db, lesson.course_id, campus_date(now))
+    if lesson.scheduled_start:
+        require_semester_date(db, lesson.course_id, campus_date(lesson.scheduled_start))
+    if lesson.status not in ("scheduled", "needs_attention"):
+        raise HTTPException(status_code=400, detail=_NOT_OPENABLE.get(lesson.status, f"A {lesson.status} class cannot be opened"))
+    if not lesson.scheduled_start or not lesson.scheduled_end:
+        raise HTTPException(status_code=400, detail="This class has no scheduled time")
+    if not class_can_open(lesson, now):
+        raise HTTPException(status_code=400, detail="Class can only be opened from one hour before start until it ends")
+    lesson.opened_at = now
+    lesson.opened_by_user_id = current_user.id
+    lesson.status = "open"
+    lesson.is_open = True
+    db.commit()
+    db.refresh(lesson)
+    return lesson
+
+
+def with_class_type(db: Session, lessons):
+    """Give each class its type for SessionResponse.role: its own meeting's role (a replacement takes its original's),
+    None when no meeting can be found (never guessed). One query for the meetings."""
+    meeting_of = {lesson.id: lesson.meeting_id or source_meeting_id(db, lesson) for lesson in lessons}
+    ids = {meeting_id for meeting_id in meeting_of.values() if meeting_id}
+    roles = dict(db.query(ClassMeeting.id, ClassMeeting.role).filter(ClassMeeting.id.in_(ids)).all()) if ids else {}
+    for lesson in lessons:
+        lesson.role = roles.get(meeting_of[lesson.id])
+    return lessons
 
 
 def _scheduled_bounds(slot: dict, local_date) -> tuple[datetime, datetime]:
@@ -258,55 +335,11 @@ def open_session(body: SessionCreate, db: Session = Depends(get_db), current_use
     require_semester_date(db, course.id, now_local.date())
     # Serialize opening against timetable edits and other opens for this course.
     db.query(ClassMeeting.id).filter(ClassMeeting.course_id == course.id).order_by(ClassMeeting.id).with_for_update().all()
-    slot = validate_session_opening(db, body.course_id, body.class_group, now_local, body.meeting_id)
-    if not slot:
-        raise HTTPException(status_code=400, detail="No matching class is scheduled today")
-    if current_user.role != "admin":
-        meeting = db.get(ClassMeeting, slot["meeting_id"])
-        if not meeting or meeting.lecturer_id != require_own_profile(db, Lecturer, current_user.id, "Lecturer").id:
-            raise HTTPException(status_code=403, detail="You can only manage classes you teach")
-    scheduled_start, scheduled_end = _scheduled_bounds(slot, now_local.date())
-
-    # Check if there is already an active session for this course and group
-    active_session = db.query(ClassSession).filter(
-        ClassSession.course_id == body.course_id,
-        ClassSession.class_group == body.class_group,
-        ClassSession.is_open == True
-    ).first()
-    if active_session:
-        raise HTTPException(
-            status_code=400,
-            detail=f"An active session already exists for this course under group '{body.class_group}'"
-        )
-
-    # Open a session for the requested group ONLY. Opening one group must not
-    # cascade to other groups — a G1 opening must not let G2/G3 students check
-    # in. ("All" is a course-wide lecture that every enrolled student attends.)
-    # The active-session guard above already ensured this group is not open, so
-    # a fresh session is always created and returned (no None fallback -> no 500).
-    sess = db.query(ClassSession).filter(
-        ClassSession.meeting_id == slot["meeting_id"],
-        ClassSession.scheduled_start == scheduled_start,
-    ).first()
-    if sess and sess.status == "cancelled":
-        raise HTTPException(status_code=400, detail="This class was cancelled and cannot be opened")
-    if sess and sess.status == "open":
-        raise HTTPException(status_code=400, detail="This class is already open")
-    if sess and sess.status == "completed":
-        raise HTTPException(status_code=400, detail="This class has already finished")
-    if not sess:
-        sess = ClassSession(course_id=body.course_id, meeting_id=slot["meeting_id"],
-                            scheduled_start=scheduled_start, scheduled_end=scheduled_end,
-                            class_group=body.class_group, room=slot.get("room"),
-                            semester=_semester_for(db, body.course_id))
-        db.add(sess)
-    sess.opened_at = utcnow()
-    sess.opened_by_user_id = current_user.id
-    sess.status = "open"
-    sess.is_open = True
-    db.commit()
-    db.refresh(sess)
-    return sess
+    # Resolve the exact class, then open it under the same rule as a Today row. Opening one class never opens or blocks
+    # another: each group's Lecture, Tutorial and Practical is its own class ("All" is the course-wide lecture).
+    slot = _resolve_timetable_slot(db, current_user, body, now_local)
+    lesson = _timetable_class_row(db, slot, now_local.date())
+    return with_class_type(db, [open_class(db, current_user, lesson, now_local - local_offset())])[0]
 
 
 @router.get("/today")
@@ -431,25 +464,7 @@ def get_classes_needing_attention(db: Session = Depends(get_db),
 @router.post("/{id}/open", response_model=SessionResponse)
 def open_scheduled_class(id: str, db: Session = Depends(get_db), current_user: User = Depends(require_lecturer)):
     lesson = _lock_class_session(db, id)
-    require_course_access(db, current_user, lesson.course_id, "open this class")
-    require_class_responsibility(db, current_user, lesson)
-    now = utcnow()
-    require_semester_date(db, lesson.course_id, campus_date(now))
-    if lesson.scheduled_start:
-        require_semester_date(db, lesson.course_id, campus_date(lesson.scheduled_start))
-    if lesson.status not in ("scheduled", "needs_attention"):
-        raise HTTPException(status_code=400, detail=f"A {lesson.status} class cannot be opened")
-    if not lesson.scheduled_start or not lesson.scheduled_end:
-        raise HTTPException(status_code=400, detail="This class has no scheduled time")
-    if not class_can_open(lesson, now):
-        raise HTTPException(status_code=400, detail="Class can only be opened from one hour before start until it ends")
-    lesson.opened_at = now
-    lesson.opened_by_user_id = current_user.id
-    lesson.status = "open"
-    lesson.is_open = True
-    db.commit()
-    db.refresh(lesson)
-    return lesson
+    return with_class_type(db, [open_class(db, current_user, lesson, utcnow())])[0]
 
 
 @router.post("/{id}/held", response_model=SessionResponse)
@@ -469,7 +484,7 @@ def mark_missed_class_as_held(id: str, db: Session = Depends(get_db),
         db, current_user, "Confirm class held", lesson,
         "Attendance was not opened; class confirmed after review",
     )
-    return lesson
+    return with_class_type(db, [lesson])[0]
 
 
 @router.post("/{id}/cancel", response_model=SessionResponse)
@@ -490,7 +505,7 @@ def cancel_class(id: str, body: ClassCancellation, db: Session = Depends(get_db)
     db.commit()
     db.refresh(lesson)
     _audit_class_action(db, current_user, "Cancel class", lesson, f"reason={body.reason}")
-    return lesson
+    return with_class_type(db, [lesson])[0]
 
 
 def _lock_class_session(db: Session, id: str):
@@ -544,7 +559,7 @@ def arrange_replacement_class(id: str, body: ReplacementClassCreate,
     db.refresh(replacement)
     _audit_class_action(db, current_user, "Arrange replacement class", replacement,
                         f"replaces={cancelled.id}; room={body.room}")
-    return replacement
+    return with_class_type(db, [replacement])[0]
 
 
 @router.get("/barred-list-readiness")
@@ -819,15 +834,18 @@ def get_active_lecturer_sessions(db: Session = Depends(get_db), current_user: Us
     sync_class_sessions()
     lecturer = db.query(Lecturer).filter(Lecturer.user_id == current_user.id).first()
     if not lecturer:
-        if current_user.role == "admin":
-            sessions = db.query(ClassSession).filter(ClassSession.is_open == True).all()
-        else:
+        if current_user.role != "admin":
             raise HTTPException(status_code=404, detail="Lecturer profile not found")
+        sessions = db.query(ClassSession).filter(ClassSession.is_open == True).all()
     else:
         sessions = db.query(ClassSession).filter(
             ClassSession.course_id.in_(timetable_access.teaching_course_ids(db, lecturer.id)),
             ClassSession.is_open == True
         ).all()
+        # Staff: an operational class list of only the classes this person is responsible for (CM-6, D-03), as in the
+        # class history; admins keep their earlier list. Reading a roster keeps the read scope (GET /sessions/{id}/attendance).
+        if current_user.role != "admin":
+            sessions = [lesson for lesson in sessions if responsible_for_class(db, lecturer.id, lesson)]
 
     now_utc = utcnow()
 
@@ -835,10 +853,10 @@ def get_active_lecturer_sessions(db: Session = Depends(get_db), current_user: Us
     # A session past its end is simply excluded from the response; persisting the
     # closed state is left to sync_class_sessions (and the check-in guard), so
     # this GET stays idempotent.
-    return [
+    return with_class_type(db, [
         s for s in sessions
         if now_utc <= session_end_utc(s, get_course_group_slots(db, s.course_id, s.class_group))
-    ]
+    ])
 
 
 # 7. List courses taught by the lecturer (Lecturer/Admin only)
@@ -890,7 +908,7 @@ def get_course_sessions(course_id: str, db: Session = Depends(get_db), current_u
     if current_user.role != "admin":
         lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
         sessions = [lesson for lesson in sessions if responsible_for_class(db, lecturer.id, lesson)]
-    return sessions
+    return with_class_type(db, sessions)
 
 
 # 9. Override/Update student attendance record (Lecturer/Admin only)

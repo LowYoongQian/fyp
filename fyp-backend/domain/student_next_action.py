@@ -10,12 +10,14 @@ from db.models import Enrolment, Student, User
 
 
 def _session_brief(item: dict) -> dict:
-    return {key: item[key] for key in ("id", "course_id", "course_code", "course_name", "class_group", "scheduled_start", "scheduled_end", "room")}
+    return {key: item.get(key) for key in ("id", "course_id", "course_code", "course_name", "class_group", "scheduled_start", "scheduled_end", "room",
+                                          "checkin_state")}
 
 
 def decide(db: Session, user: User, student: Student, open_sessions: list, upcoming) -> dict:
+    # A class the student can check in to now comes before one opened early that has not started ("waiting").
     waiting = sorted((s for s in open_sessions if not s["already_checked_in"]),
-                     key=lambda s: (s["scheduled_start"] is None, s["scheduled_start"] or "", str(s["id"])))
+                     key=lambda s: (s.get("checkin_state") == "waiting", s["scheduled_start"] is None, s["scheduled_start"] or "", str(s["id"])))
     checked_in = len(open_sessions) - len(waiting)
     base = {"checked_in": checked_in, "waiting": len(waiting), "face_registered": bool(student.is_face_registered),
             "email_verified": bool(user.recovery_email_verified), "session": None, "next_class": None}

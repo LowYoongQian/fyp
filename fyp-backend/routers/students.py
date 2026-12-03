@@ -21,7 +21,7 @@ from integrations.face import (
     _cosine_distance, _FACE_MATCH_THRESHOLD,
 )
 from domain import student_next_action, timetable_access
-from domain.scheduler import calculate_schedule, get_course_group_slots, session_end_utc
+from domain.scheduler import calculate_schedule, get_course_group_slots, session_checkin_state
 from domain.session_sync import sync_class_sessions
 from routers.attendance_features import _next_meeting
 from routers.face_enrolment import FaceCaptureSubmit, submit_capture, face_version, lock_student
@@ -234,11 +234,21 @@ def _open_sessions(db: Session, student: Student) -> list:
     # check-in guard, so this GET stays idempotent (see J in the review doc).
     now_utc = utcnow()
     from domain.semesters import campus_date, within_semester
-    rows = [
-        (s, c, cg) for s, c, cg in rows
-        if now_utc <= session_end_utc(s, get_course_group_slots(db, s.course_id, s.class_group))
-        and within_semester(c.semester if c.semester_id else None, campus_date(now_utc))
-    ]
+    # Each class's own window: "before" = opened early, check-in waits for its start; "open" = check-in allowed now.
+    # Ended classes are left out. Several classes can be open at once (a running class and the next one opened early),
+    # so running classes come first, then by start: installed apps take the first match for a course and group, and
+    # this puts the class they can check in to now in front.
+    states = {}
+    for s, c, _ in rows:
+        try:
+            states[s.id] = session_checkin_state(s, get_course_group_slots(db, s.course_id, s.class_group), now_utc)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            states[s.id] = "open"   # an invalid time is refused at check-in (require_open_checkin) with its own message
+    rows = sorted(
+        ((s, c, cg) for s, c, cg in rows
+         if states[s.id] != "ended" and within_semester(c.semester if c.semester_id else None, campus_date(now_utc))),
+        key=lambda row: (states[row[0].id] != "open", row[0].scheduled_start or row[0].opened_at or now_utc, str(row[0].id)),
+    )
 
     # Which of these sessions the student has already checked into.
     session_ids = [s.id for s, _, _ in rows]
@@ -268,6 +278,10 @@ def _open_sessions(db: Session, student: Student) -> list:
             "is_replacement": s.replacement_for_session_id is not None,
             "is_open": s.is_open,
             "already_checked_in": s.id in checked_in,
+            # The exact class: its timetable meeting (None for a replacement), and what the student may do with it now:
+            # "checked_in", "eligible" (check in now) or "waiting" (opened early; check-in starts at scheduled_start).
+            "meeting_id": s.meeting_id,
+            "checkin_state": "checked_in" if s.id in checked_in else ("eligible" if states[s.id] == "open" else "waiting"),
         }
         for s, c, _ in rows
     ]
