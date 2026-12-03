@@ -323,6 +323,8 @@ export interface ActiveSession {
   room?: string | null;
   cancel_reason?: string | null;
   replacement_for_session_id?: number | string | null;
+  /** Class type: the class's own meeting role (a replacement reports its original's); null when not recorded. */
+  role?: string | null;
 }
 
 export interface TodayClass extends ActiveSession {
@@ -621,7 +623,7 @@ export interface StudentNextAction {
   action: 'check_in' | 'register_face' | 'verify_email' | 'view_next_class' | 'none';
   reason?: 'no_upcoming_class' | 'no_enrolment';
   checked_in: number; waiting: number; face_registered: boolean; email_verified: boolean;
-  session: { id: string; course_id: string; course_code: string; course_name: string; class_group: string; scheduled_start: string | null; scheduled_end: string | null; room: string | null } | null;
+  session: { id: string; course_id: string; course_code: string; course_name: string; class_group: string; scheduled_start: string | null; scheduled_end: string | null; room: string | null; checkin_state?: 'eligible' | 'waiting' } | null;
   next_class: { course_id: string; course_code: string; course_name: string; role: string; room: string | null; day: string; start: string; end: string; starts_at_local: string; meeting_id: string } | null;
 }
 

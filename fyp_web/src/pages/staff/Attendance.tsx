@@ -23,14 +23,29 @@ const normalizeClassGroup = (group?: string | null) => {
   return normalized.startsWith('GROUP') ? `G${normalized.slice(5)}` : normalized;
 };
 
+/** When a class takes place: its scheduled start; an older class without one falls back to when it was opened. */
+const classTime = (session: ActiveSession) => session.scheduled_start || session.opened_at || '';
+const CLASS_TYPES: Record<string, string> = { Lecture: 'Lecture', Tutor: 'Tutorial', Practical: 'Practical' };
+/** The class's own type from the server; a replacement says so. Nothing is invented when the type is not recorded. */
+const classTypeLabel = (session: ActiveSession) => {
+  const type = session.role ? (CLASS_TYPES[session.role] || session.role) : 'Type not recorded';
+  return session.replacement_for_session_id ? `Replacement · ${type}` : type;
+};
+const groupLabel = (group?: string | null) => normalizeClassGroup(group) === 'ALL' ? 'All groups' : `Group ${String(group || '').replace(/^G/i, '')}`;
+const clockTime = (iso?: string | null) => iso ? new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+/** The class's own scheduled time ("10:00 AM – 12:00 PM"), or when it was opened for an older class without one. */
+const classTimeRange = (session: ActiveSession) => session.scheduled_start && session.scheduled_end
+  ? `${clockTime(session.scheduled_start)} – ${clockTime(session.scheduled_end)}`
+  : session.opened_at ? `Opened ${clockTime(session.opened_at)}` : 'Time not recorded';
+const classStatus = (session: ActiveSession) => session.is_open || session.status === 'open' ? 'Open' : session.status === 'completed' ? 'Completed' : (session.status || 'Closed');
+
 export const Attendance: React.FC = () => {
   const [courses, setCourses] = useState<Course[]>([]);
   const [students, setStudents] = useState<any[]>([]);
-  const [enrolments, setEnrolments] = useState<any[]>([]);
   
   const [selectedCourseId, setSelectedCourseId] = useState<string>('');
   const [isCourseDropdownOpen, setIsCourseDropdownOpen] = useState(false);
-  const [selectedGroup, setSelectedGroup] = useState<string>('G1');
+  const [selectedGroup, setSelectedGroup] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   
   // Real Class Sessions State
@@ -48,71 +63,16 @@ export const Attendance: React.FC = () => {
   const [copiedStudentId, setCopiedStudentId] = useState<number | string | null>(null);
   const attendanceMutationVersions = useRef(new Map<string, number>());
 
-  const getAvailableGroupsForCourse = (courseId: string): string[] => {
-    if (!courseId) return ['G1'];
-    const inUse = Array.from(new Set(
-      enrolments
-        .filter(e => e.course_id.toString() === courseId)
-        .map(e => e.class_group)
-    )).filter((g: any) => g && g.startsWith('G')) as string[];
-
-    if (!inUse.includes('G1')) {
-      inUse.push('G1');
-    }
-
-    const manualKey = `sas_manual_groups_${courseId}`;
-    try {
-      const storedManual = JSON.parse(localStorage.getItem(manualKey) || '[]');
-      storedManual.forEach((g: string) => {
-        if (!inUse.includes(g)) {
-          inUse.push(g);
-        }
-      });
-    } catch (e) {
-      console.error(e);
-    }
-
-    inUse.sort((a, b) => {
-      const numA = parseInt(a.replace('G', '')) || 1;
-      const numB = parseInt(b.replace('G', '')) || 1;
-      return numA - numB;
-    });
-
-    const highestGroup = inUse[inUse.length - 1];
-    const count = enrolments.filter(e => e.course_id.toString() === courseId && e.class_group === highestGroup).length;
-    if (count >= 25) {
-      const highestNum = parseInt(highestGroup.replace('G', '')) || 1;
-      const nextGroup = `G${highestNum + 1}`;
-      if (!inUse.includes(nextGroup)) {
-        inUse.push(nextGroup);
-      }
-    }
-
-    return inUse;
-  };
-
-  // Reset selectedGroup to G1 or check validity when course or enrolments change
-  useEffect(() => {
-    if (!selectedCourseId) return;
-    const available = getAvailableGroupsForCourse(selectedCourseId);
-    if (selectedGroup !== 'All' && !available.includes(selectedGroup)) {
-      setSelectedGroup('G1');
-    }
-  }, [selectedCourseId, enrolments]);
-
   // Load initial courses, students, and enrolments
   useEffect(() => {
     const loadInitialData = async () => {
       try {
-        const [coursesList, studentsList, enrolmentsList] = await Promise.all([
+        const [coursesList, studentsList] = await Promise.all([
           apiService.getCourses(),
           apiService.getStudents(),
-          // The lecturer's own current-semester enrolments, not every enrolment in the system.
-          apiService.getLecturerEnrolments()
         ]);
         setCourses(coursesList);
         setStudents(studentsList);
-        setEnrolments(enrolmentsList);
       } catch (err) {
         console.error("Failed to load initial data in Attendance:", err);
       }
@@ -128,6 +88,10 @@ export const Attendance: React.FC = () => {
         setSelectedSessionId('');
         return;
       }
+      // No class, group or roster of the previous course may show while this one loads.
+      setSessions([]);
+      setSelectedSessionId('');
+      setRecords([]);
       setLoadingSessions(true);
       try {
         const data = await apiService.getCourseSessions(selectedCourseId);
@@ -231,7 +195,7 @@ export const Attendance: React.FC = () => {
     const normalizedGroup = normalizeClassGroup(selectedGroup);
     const matchingSession = sessions.find((session) => (
       normalizeClassGroup(session.class_group) === normalizedGroup
-      && getLocalDateString(session.opened_at) === dateStr
+      && getLocalDateString(classTime(session)) === dateStr
     ));
     setSelectedDate(dateStr);
     setSelectedSessionId(matchingSession ? String(matchingSession.id) : '');
@@ -239,13 +203,33 @@ export const Attendance: React.FC = () => {
     setIsCalendarOpen(false);
   };
 
+  // The group options are the groups of this person's own classes in the course (the server lists only classes they are
+  // responsible for), Lecture ("All") first; the first is chosen by default. No group is offered that has no class of theirs.
+  const groupOptions = React.useMemo(() => {
+    const byKey = new Map<string, string>();
+    sessions.forEach(session => {
+      const key = normalizeClassGroup(session.class_group);
+      if (key && !byKey.has(key)) byKey.set(key, session.class_group);
+    });
+    const order = (key: string) => key === 'ALL' ? -1 : parseInt(key.replace(/^G/, ''), 10) || 0;
+    return Array.from(byKey.entries()).sort(([a], [b]) => order(a) - order(b)).map(([, group]) => group);
+  }, [sessions]);
+
+  useEffect(() => {
+    if (loadingSessions) return;
+    if (!groupOptions.some(group => normalizeClassGroup(group) === normalizeClassGroup(selectedGroup))) {
+      setSelectedGroup(groupOptions[0] || '');
+      setSelectedDate('');
+    }
+  }, [groupOptions, loadingSessions, selectedGroup]);
+
   // Filter sessions by selectedGroup and selectedDate, and auto-select most recent
   const groupSessions = React.useMemo(() => {
     const normalizedGroup = normalizeClassGroup(selectedGroup);
     let filtered = sessions.filter(s => normalizeClassGroup(s.class_group) === normalizedGroup);
     if (selectedDate) {
       filtered = filtered.filter(s => {
-        const localDate = getLocalDateString(s.opened_at);
+        const localDate = getLocalDateString(classTime(s));
         return localDate === selectedDate;
       });
     }
@@ -444,7 +428,7 @@ export const Attendance: React.FC = () => {
       const belongsToGroup = normalizeClassGroup(session.class_group) === normalizeClassGroup(selectedGroup);
       if (!belongsToGroup) return;
 
-      const date = getLocalDateString(session.opened_at);
+      const date = getLocalDateString(classTime(session));
       if (date) dates.set(date, (dates.get(date) || 0) + 1);
     });
 
@@ -496,12 +480,12 @@ export const Attendance: React.FC = () => {
 
   const selectedSessionLabel = React.useMemo(() => {
     if (loadingSessions) return 'Loading sessions...';
-    if (!selectedSession) return '--- No Session Found ---';
-    const date = selectedSession.opened_at ? new Date(selectedSession.opened_at) : null;
+    if (!selectedSession) return sessions.length === 0 ? '--- No classes ---' : '--- No Session Found ---';
+    const date = classTime(selectedSession) ? new Date(classTime(selectedSession)) : null;
     const dateLabel = date && !Number.isNaN(date.getTime())
       ? date.toLocaleDateString('en-MY', { day: 'numeric', month: 'short', year: 'numeric' })
-      : 'Session';
-    return `${dateLabel} (${selectedSession.is_open ? 'Active' : 'Closed'})`;
+      : 'Date not recorded';
+    return `${dateLabel} · ${classTypeLabel(selectedSession)} · ${classTimeRange(selectedSession)} (${classStatus(selectedSession)})`;
   }, [loadingSessions, selectedSession]);
 
   return (
@@ -582,6 +566,7 @@ export const Attendance: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setSelectedCourseId('');
+                        setSelectedGroup('');
                         setSelectedDate('');
                         setSelectedSessionId('');
                         setRecords([]);
@@ -604,6 +589,7 @@ export const Attendance: React.FC = () => {
                           type="button"
                           onClick={() => {
                             setSelectedCourseId(String(c.id));
+                            setSelectedGroup('');
                             setSelectedDate('');
                             setSelectedSessionId('');
                             setRecords([]);
@@ -646,16 +632,17 @@ export const Attendance: React.FC = () => {
                   className="w-full uipro-input py-2 px-3.5 text-left flex items-center justify-between bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 hover:bg-slate-100/50 transition-all cursor-pointer font-semibold"
                 >
                   <span key={`attendance-group-label-${selectedGroup}`} className="truncate">
-                    {selectedGroup === 'All' ? 'Full Lecture Session' : `Group ${selectedGroup.replace('G', '')}`}
+                    {!selectedCourseId ? 'Select a course first' : loadingSessions ? 'Loading classes...'
+                      : !selectedGroup ? 'No classes in this course' : selectedGroup === 'All' ? 'Full Lecture Session' : `Group ${selectedGroup.replace('G', '')}`}
                   </span>
                   <ChevronDown className="h-4 w-4 text-slate-400 shrink-0 ml-2" />
                 </button>
 
-                {isGroupDropdownOpen && (
+                {isGroupDropdownOpen && groupOptions.length > 0 && (
                   <>
                     <div className="fixed inset-0 z-30" onClick={() => setIsGroupDropdownOpen(false)} />
                     <FloatingPanel className="absolute left-0 right-0 mt-1 max-h-56 overflow-y-auto bg-white/95 backdrop-blur-md border border-slate-200 rounded-xl shadow-lg z-50 animate-in fade-in duration-100">
-                    {['All', ...getAvailableGroupsForCourse(selectedCourseId)].map((g) => (
+                    {groupOptions.map((g) => (
                       <button
                         key={g}
                         type="button"
@@ -857,10 +844,10 @@ export const Attendance: React.FC = () => {
                           }`}
                         >
                           <span className="font-semibold text-slate-800 group-hover:text-white transition-colors">
-                            Session Date: {new Date(s.opened_at!).toLocaleDateString()}
+                            {classTime(s) ? new Date(classTime(s)).toLocaleDateString() : 'Date not recorded'} · {classTypeLabel(s)}
                           </span>
                           <span className="text-[10px] text-slate-500 group-hover:text-white/80 transition-colors">
-                            Opened: {new Date(s.opened_at!).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} · {s.is_open ? 'Active' : 'Closed'}
+                            {groupLabel(s.class_group)} · {classTimeRange(s)} · {classStatus(s)}
                           </span>
                         </button>
                       ))}
@@ -952,8 +939,8 @@ export const Attendance: React.FC = () => {
                             </>
                           ) : (
                             <>
-                              <span>No class sessions found for this course group.</span>
-                              <span className="text-[10px] text-slate-400 normal-case font-medium">Please launch an active session from the dashboard first.</span>
+                              <span>{sessions.length === 0 && !loadingSessions ? 'You have no classes in this course yet.' : 'No class sessions found for this course group.'}</span>
+                              <span className="text-[10px] text-slate-400 normal-case font-medium">{sessions.length === 0 && !loadingSessions ? 'Classes you teach appear here once they are opened or held.' : 'Please launch an active session from the dashboard first.'}</span>
                             </>
                           )}
                         </div>
@@ -968,18 +955,14 @@ export const Attendance: React.FC = () => {
                   ) : (
                     filteredRecords.map((record) => {
                       const isPresent = record.status === 'present';
-                      const selectedCourse = courses.find(c => c.id.toString() === selectedCourseId);
-                      const currentSession = sessions.find(s => s.id.toString() === selectedSessionId);
-                      
-                      const openedDateStr = currentSession?.opened_at
-                        ? new Date(currentSession.opened_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+                      // The selected class's own date, type and scheduled time (a replacement's too), never the course's lecture slot.
+                      const currentSession = selectedSession;
+                      const when = currentSession && classTime(currentSession)
+                        ? new Date(classTime(currentSession)).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
                         : '';
-                      // The schedule is hidden for a course outside a current semester; the session's own date is then all there is to show.
-                      const day = selectedCourse?.schedule_day || '';
-                      const start = selectedCourse?.schedule_start ? selectedCourse.schedule_start.substring(0, 5) : '';
-                      const end = selectedCourse?.schedule_end ? selectedCourse.schedule_end.substring(0, 5) : '';
-                      const scheduleStr = start && end ? `${day} ${start}-${end}` : day;
-                      const sessionDateTimeStr = openedDateStr ? (scheduleStr ? `${openedDateStr} (${scheduleStr})` : openedDateStr) : scheduleStr || 'No date';
+                      const sessionDateTimeStr = currentSession
+                        ? `${when || 'Date not recorded'} (${classTypeLabel(currentSession)} ${classTimeRange(currentSession)})`
+                        : 'No date';
 
                       let statusBadgeClass = '';
                       let statusText = '';

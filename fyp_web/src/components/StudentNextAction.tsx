@@ -13,9 +13,12 @@ const clock = (value: string | null) => value ? new Date(value).toLocaleTimeStri
 
 function cardFor(data: NextAction): Card {
   const session = data.session;
-  const where = session ? `${session.course_code}${session.room ? ` · ${session.room}` : ''}${session.scheduled_start ? ` · started ${clock(session.scheduled_start)}` : ''}` : '';
+  // A class opened early is listed but takes check-ins only from its start ("waiting"), so it is not called started.
+  const early = session?.checkin_state === 'waiting';
+  const where = session ? `${session.course_code}${session.room ? ` · ${session.room}` : ''}${session.scheduled_start ? ` · ${early ? 'starts' : 'started'} ${clock(session.scheduled_start)}` : ''}` : '';
   switch (data.action) {
-    case 'check_in': return { icon: Smartphone, title: 'Check in now', text: `${where}. Open the mobile app to check in.${data.waiting > 1 ? ` ${data.waiting - 1} more class${data.waiting > 2 ? 'es are' : ' is'} open.` : ''}` };
+    case 'check_in': if (early) return { icon: CalendarClock, title: 'Check-in opens soon', text: `${where}. Check in from the mobile app once the class starts.` };
+      return { icon: Smartphone, title: 'Check in now', text: `${where}. Open the mobile app to check in.${data.waiting > 1 ? ` ${data.waiting - 1} more class${data.waiting > 2 ? 'es are' : ' is'} open.` : ''}` };
     case 'register_face': return { icon: ScanFace, title: 'Register your face', text: session ? `${session.course_code} is open, but you need a registered face to check in. Open the mobile app to register.` : 'You need a registered face to check in. Open the mobile app to register.' };
     case 'verify_email': return { icon: Mail, title: 'Verify your email', text: 'Add and verify a personal email for notices and password resets.', button: { label: 'Verify email', run: () => window.dispatchEvent(new CustomEvent('open-user-profile', { detail: { tab: 'security' } })) } };
     case 'view_next_class': {

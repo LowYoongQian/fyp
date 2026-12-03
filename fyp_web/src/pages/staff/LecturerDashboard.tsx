@@ -1,5 +1,6 @@
 import { FloatingPanel } from '../../components/FloatingPanel';
 import React, { useState, useEffect, useRef } from 'react';
+import Swal from 'sweetalert2';
 import { useAuth } from '../../context/AuthContext';
 import { apiService } from '../../services/api';
 import { useLiveRefresh } from '../../hooks/useLiveRefresh';
@@ -9,7 +10,7 @@ import { AnnouncementDetailsDialog } from '../../components/AnnouncementDetailsD
 import { CardOpenButton } from '../../components/CardOpenButton';
 import { relativeTime } from '../../utils/announcementMeta';
 import { isLiveConnected, subscribeLive } from '../../services/liveUpdates';
-import { swalSuccess } from '../../utils/swal';
+import { swalConfirm, swalError, swalSuccess } from '../../utils/swal';
 import { ShimmerTableRows } from '../../components/Shimmer';
 import { readRecentStaffPages, STAFF_PAGE_LINKS, type StaffPageId } from '../../utils/staffRecentPages';
 import type {
@@ -117,10 +118,10 @@ const LocalClock: React.FC = () => {
 export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate }) => {
   const { user } = useAuth();
   const [courses, setCourses] = useState<Course[]>([]);
-  const [enrolments, setEnrolments] = useState<any[]>([]);
   const [activeSessions, setActiveSessions] = useState<ActiveSession[]>([]);
   const [todayClasses, setTodayClasses] = useState<TodayClass[]>([]);
   const [classesNeedingAttention, setClassesNeedingAttention] = useState<TodayClass[]>([]);
+  const [classActionId, setClassActionId] = useState<string | null>(null);
   const [dashboardSummary, setDashboardSummary] = useState<LecturerDashboardSummary | null>(null);
   const [summaryLoading, setSummaryLoading] = useState(true);
   const [overviewLoading, setOverviewLoading] = useState(true);
@@ -173,8 +174,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
     setActiveSessions(active); setDashboardSummary(summary); setTodayClasses(today); setClassesNeedingAttention(attention);
   }, ['sessions', 'attendance', 'timetable'], String(user?.user_id));
   useLiveRefresh(async () => {
-    const [list, enrolled] = await Promise.all([apiService.getCourses(), apiService.getLecturerEnrolments()]);
-    setCourses(list); setEnrolments(enrolled);
+    setCourses(await apiService.getCourses());
   }, ['timetable'], String(user?.user_id));
   useLiveRefresh(async () => setRealAnnouncements(await apiService.lecturerGetAnnouncements()), ['notices'], String(user?.user_id));
   useNotificationListRecord({ tab: 'dashboard', kinds: ['announcement'], ids: realAnnouncements.map(item => String(item.id)), ready: !overviewLoading, dataVersion: realAnnouncements });
@@ -187,66 +187,18 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
     return '';
   };
 
-  const getAvailableGroupsForCourse = (courseId: string): string[] => {
-    if (!courseId) return ['G1'];
-    const matched = courses.find(c => 
-      getCourseIdentifier(c) === courseId || 
-      String(c.id) === courseId || 
-      (c.course_id && String(c.course_id) === courseId) || 
-      c.course_code === courseId
-    );
-    const targetIdStr = matched ? String(matched.id) : courseId;
-    const targetCode = matched ? matched.course_code : courseId;
-
-    const inUse = Array.from(new Set(
-      enrolments
-        .filter(e => String(e.course_id) === targetIdStr || e.course_code === targetCode)
-        .map(e => e.class_group)
-    )).filter((g: any) => g && g.startsWith('G')) as string[];
-
-    if (!inUse.includes('G1')) {
-      inUse.push('G1');
-    }
-
-    const manualKey = `sas_manual_groups_${courseId}`;
-    try {
-      const storedManual = JSON.parse(localStorage.getItem(manualKey) || '[]');
-      storedManual.forEach((g: string) => {
-        if (!inUse.includes(g)) {
-          inUse.push(g);
-        }
-      });
-    } catch (e) {
-      console.error(e);
-    }
-
-    inUse.sort((a, b) => {
-      const numA = parseInt(a.replace('G', '')) || 1;
-      const numB = parseInt(b.replace('G', '')) || 1;
-      return numA - numB;
-    });
-
-    const highestGroup = inUse[inUse.length - 1];
-    const count = enrolments.filter(e => e.course_id.toString() === courseId && e.class_group === highestGroup).length;
-    if (count >= 25) {
-      const highestNum = parseInt(highestGroup.replace('G', '')) || 1;
-      const nextGroup = `G${highestNum + 1}`;
-      if (!inUse.includes(nextGroup)) {
-        inUse.push(nextGroup);
-      }
-    }
-
-    return inUse;
+  // Start form: the groups of the caller's own classes of this course today (the lecture is "All"), never enrolment groups.
+  const groupOrder = (g: string) => (g === 'All' ? 0 : parseInt(g.replace(/\D/g, '')) || 99);
+  const groupsForCourse = (courseId: string): string[] => Array.from(new Set(todayClasses
+    .filter(lesson => String(lesson.course_id) === String(courseId) && lesson.role !== 'Replacement' && lesson.class_group)
+    .map(lesson => lesson.class_group as string))).sort((a, b) => groupOrder(a) - groupOrder(b));
+  /** Default group: the class that can still be opened soonest, else the first of the caller's groups. */
+  const defaultGroupFor = (courseId: string) => {
+    const mine = todayClasses.filter(lesson => String(lesson.course_id) === String(courseId) && lesson.role !== 'Replacement' && lesson.class_group);
+    const next = mine.find(lesson => ['scheduled', 'needs_attention'].includes(lesson.status ?? '') && lesson.scheduled_end
+      && new Date(lesson.scheduled_end).getTime() > Date.now());
+    return next?.class_group || groupsForCourse(courseId)[0] || '';
   };
-
-  // Reset classGroup to G1 or check validity when course or enrolments change
-  useEffect(() => {
-    if (!selectedCourseId) return;
-    const available = getAvailableGroupsForCourse(selectedCourseId);
-    if (classGroup !== 'All' && !available.includes(classGroup)) {
-      setClassGroup('G1');
-    }
-  }, [selectedCourseId, enrolments]);
 
   // Load initial data
   useEffect(() => {
@@ -270,10 +222,6 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
         return [] as Course[];
       });
 
-    const enrolmentsRequest = apiService.getLecturerEnrolments()
-      .then(setEnrolments)
-      .catch((err) => console.error('Failed to load lecturer enrolments:', err));
-
     const announcementsRequest = apiService.lecturerGetAnnouncements()
       .then(setRealAnnouncements)
       .catch((err) => console.error('Failed to load lecturer announcements:', err));
@@ -293,7 +241,6 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
 
     const coursesList = await coursesRequest;
     await Promise.allSettled([
-      enrolmentsRequest,
       announcementsRequest,
       summaryRequest,
       todayClassesRequest,
@@ -311,6 +258,110 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
     setTodayClasses(today);
     setClassesNeedingAttention(attention);
     await fetchActiveSessions();
+  };
+
+  // Class actions on one exact class (the same endpoints and per-status choices as the staff app): open, cancel (then offer a
+  // replacement), mark held, arrange a replacement. The server decides responsibility, timing and status; its message is shown.
+  const runClassAction = async (lesson: TodayClass, action: () => Promise<unknown>, failTitle: string) => {
+    setClassActionId(String(lesson.id));
+    try {
+      await action();
+      return true;
+    } catch (err) {
+      const failure = err as { response?: { data?: { detail?: string } }; message?: string };
+      await swalError(failTitle, failure.response?.data?.detail || failure.message || 'Please try again.');
+      return false;
+    } finally {
+      setClassActionId(null);
+      void refreshClassOverview().catch(error => console.error('Error refreshing classes:', error));
+    }
+  };
+
+  const openClassRow = async (lesson: TodayClass) => {
+    if (await runClassAction(lesson, async () => handleStartMonitor((await apiService.openTodayClass(lesson.id)).id), 'Could not open class')) {
+      void swalSuccess('Class opened', 'Sign-in follows the scheduled class time.');
+    }
+  };
+
+  const markClassHeldRow = async (lesson: TodayClass) => {
+    if (!await swalConfirm('Mark class as held', `${lesson.course_code}: confirm this class took place although attendance was not opened.`, 'Class held')) return;
+    if (await runClassAction(lesson, () => apiService.markClassHeld(lesson.id), 'Could not mark class as held')) {
+      void swalSuccess('Class marked as held');
+    }
+  };
+
+  const arrangeReplacementRow = async (lesson: TodayClass) => {
+    const result = await Swal.fire({
+      title: 'Arrange replacement class',
+      html: `
+        <div class="grid gap-3 text-left">
+          <label class="text-sm">Start<input id="replacement-start" type="datetime-local" class="swal2-input !m-0 !w-full" /></label>
+          <label class="text-sm">End<input id="replacement-end" type="datetime-local" class="swal2-input !m-0 !w-full" /></label>
+          <label class="text-sm">Room<input id="replacement-room" class="swal2-input !m-0 !w-full" maxlength="200" /></label>
+        </div>`,
+      showCancelButton: true,
+      confirmButtonText: 'Arrange class',
+      preConfirm: () => {
+        const start = (document.getElementById('replacement-start') as HTMLInputElement).value;
+        const end = (document.getElementById('replacement-end') as HTMLInputElement).value;
+        const room = (document.getElementById('replacement-room') as HTMLInputElement).value.trim();
+        if (!start || !end || !room || new Date(end) <= new Date(start)) {
+          Swal.showValidationMessage('Enter a valid start, end and room.');
+          return false;
+        }
+        // Device time, as in the staff app (both assume the device is set to campus time).
+        return { scheduled_start: new Date(start).toISOString(), scheduled_end: new Date(end).toISOString(), room };
+      },
+    });
+    if (!result.isConfirmed || !result.value) return;
+    if (await runClassAction(lesson, () => apiService.arrangeReplacementClass(lesson.id, result.value), 'Could not arrange replacement')) {
+      void swalSuccess('Replacement arranged', 'Students and administrators were notified.');
+    }
+  };
+
+  const cancelClassRow = async (lesson: TodayClass) => {
+    const result = await Swal.fire({
+      title: 'Cancel class',
+      input: 'textarea',
+      inputLabel: `${lesson.course_code} cancellation reason`,
+      inputPlaceholder: 'Reason for cancellation',
+      inputAttributes: { maxlength: '1000' },
+      showCancelButton: true,
+      confirmButtonText: 'Cancel class',
+      cancelButtonText: 'Keep class',
+      confirmButtonColor: '#dc2626',
+      inputValidator: value => value.trim().length < 3 ? 'Enter at least 3 characters.' : undefined,
+    });
+    if (!result.isConfirmed) return;
+    if (await runClassAction(lesson, () => apiService.cancelClass(lesson.id, result.value.trim()), 'Could not cancel class')
+        && await swalConfirm('Class cancelled', 'Add a replacement class now?', 'Add replacement')) {
+      await arrangeReplacementRow(lesson);
+    }
+  };
+
+  const classTypeName = (lesson: TodayClass) => ({ Lecture: 'Lecture', Tutor: 'Tutorial', Practical: 'Practical', Replacement: 'Replacement' } as Record<string, string>)[lesson.role || ''] || lesson.role || 'Class';
+  const actionButton = 'inline-flex h-8 shrink-0 items-center justify-center rounded-lg border px-2.5 text-[9px] font-extrabold transition-colors disabled:opacity-50';
+  const classActions = (lesson: TodayClass) => {
+    const busy = classActionId === String(lesson.id);
+    return (
+      <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+        {lesson.status === 'scheduled' && (
+          <button disabled={busy} onClick={() => openClassRow(lesson)} className={`${actionButton} border-brand-blue bg-brand-blue text-white hover:bg-brand-blue/90`}>Open</button>
+        )}
+        {lesson.status === 'needs_attention' && (
+          <button disabled={busy} onClick={() => markClassHeldRow(lesson)} className={`${actionButton} border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100`}>Held</button>
+        )}
+        {(lesson.status === 'scheduled' || lesson.status === 'needs_attention') && (
+          <button disabled={busy} onClick={() => cancelClassRow(lesson)} className={`${actionButton} border-rose-200 bg-white text-rose-600 hover:bg-rose-50`}>Cancel</button>
+        )}
+        {lesson.status === 'cancelled' && (
+          <button disabled={busy} onClick={() => arrangeReplacementRow(lesson)} className={`${actionButton} border-brand-blue/20 bg-brand-blue-light/30 text-brand-blue hover:bg-brand-blue-light/60`}>Replace</button>
+        )}
+        {(lesson.status === 'open' || lesson.status === 'completed') && (
+          <button onClick={() => lesson.status === 'open' ? handleStartMonitor(lesson.id) : onNavigate?.('attendance')} className={`${actionButton} border-brand-blue/20 bg-brand-blue-light/30 text-brand-blue hover:bg-brand-blue-light/60`}>View</button>
+        )}
+      </div>
+    );
   };
 
   const fetchActiveSessions = async (coursesList?: Course[]) => {
@@ -337,11 +388,16 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
     try {
       if (!selectedCourseId) throw new Error('Please select a subject course');
       if (!classGroup) throw new Error('Please select a class allocation group');
-      const response = await apiService.openSession(selectedCourseId, classGroup);
+      // Open the exact class shown above (the caller's own Today row for this course and group), never "whichever class of the
+      // group the timetable lists first": a Tutorial and a Practical of one group are different classes.
+      const course = courses.find(c => String(c.id) === String(selectedCourseId));
+      const lesson = course ? todayClassFor(course) : undefined;
+      if (!lesson) throw new Error(classGroup === 'All' ? 'You have no lecture of this course to open today.' : `You have no Group ${classGroup.replace('G', '')} class of this course to open today.`);
+      const response = await apiService.openTodayClass(lesson.id);
       handleStartMonitor(response.id);
       void swalSuccess('Session Opened', 'Attendance window is now live for students.');
       // The session is open: the lists refresh behind the message, and a slow or failed refresh never reports the opening as failed.
-      void fetchActiveSessions();
+      void refreshClassOverview().catch(err => console.error('Error refreshing classes:', err));
       apiService.getLecturerDashboardSummary().then(setDashboardSummary, err => console.error('Error refreshing summary:', err));
     } catch (err: any) {
       console.error(err);
@@ -359,7 +415,8 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
   const todayClassFor = (course: Course) => {
     const mine = todayClasses.filter(lesson => String(lesson.course_id) === String(course.id) && lesson.class_group === classGroup
       && lesson.role !== 'Replacement' && lesson.scheduled_start && lesson.scheduled_end);
-    return mine.find(lesson => new Date(lesson.scheduled_end!).getTime() > scheduleNow.getTime()) ?? mine[mine.length - 1];
+    const notEnded = mine.filter(lesson => new Date(lesson.scheduled_end!).getTime() > scheduleNow.getTime());
+    return notEnded.find(lesson => ['scheduled', 'needs_attention'].includes(lesson.status ?? '')) ?? notEnded[0] ?? mine[mine.length - 1];
   };
 
   const checkScheduleStatus = (course?: Course): ScheduleStatus => {
@@ -459,7 +516,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
 
   const startPolling = (sessionId: number | string) => {
     stopPolling();
-    let last = Date.now();
+    let last = 0;   // tick() below sets it at once
     const tick = async () => {
       last = Date.now();
       try {
@@ -863,7 +920,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
                                 type="button"
                                 onClick={() => {
                                   setSelectedCourseId(cId);
-                                  setClassGroup('');
+                                  setClassGroup(defaultGroupFor(cId));
                                   setIsCourseOpen(false);
                                   triggerReRender();
                                 }}
@@ -993,9 +1050,9 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
                     <button
                       key={`group-btn-${renderKey}-${classGroup}`}
                       type="button"
-                      disabled={!selectedCourseId}
+                      disabled={!selectedCourseId || groupsForCourse(selectedCourseId).length === 0}
                       onClick={() => {
-                        if (!selectedCourseId) return;
+                        if (!selectedCourseId || groupsForCourse(selectedCourseId).length === 0) return;
                         setIsGroupOpen(prev => !prev);
                         setIsCourseOpen(false);
                       }}
@@ -1008,6 +1065,8 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
                       <span className="truncate">
                         {!selectedCourseId
                           ? '-- Select Subject Course First --'
+                          : groupsForCourse(selectedCourseId).length === 0
+                            ? 'No classes of yours in this course today'
                           : !classGroup
                             ? '-- Select Class Allocation Group --'
                             : classGroup === 'All'
@@ -1019,7 +1078,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
 
                     {isGroupOpen && selectedCourseId && (
                       <FloatingPanel className="absolute left-0 right-0 mt-1.5 max-h-60 overflow-y-auto bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border border-slate-200/80 dark:border-slate-700/80 shadow-2xl rounded-2xl p-1.5 z-50 animate-in fade-in zoom-in-95 duration-150">
-                        {['All', ...getAvailableGroupsForCourse(selectedCourseId)].map((g) => {
+                        {groupsForCourse(selectedCourseId).map((g) => {
                           const isSelected = classGroup === g;
                           const labelText = g === 'All' ? 'Lecture (All Allocation Groups)' : `Group ${g.replace('G', '')}`;
                           return (
@@ -1194,9 +1253,9 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
 
               {todayClasses
                 .filter(lesson => !activeSessions.some(session => String(session.id) === String(lesson.id)))
-                .slice(0, Math.max(0, 2 - activeSessions.length))
                 .map(lesson => {
                   const start = lesson.scheduled_start ? new Date(lesson.scheduled_start) : null;
+                  const end = lesson.scheduled_end ? new Date(lesson.scheduled_end) : null;
                   return (
                     <div key={`today-${lesson.id}`} className="flex min-h-[68px] items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 transition-colors hover:border-brand-blue/25 hover:bg-slate-50/60">
                       <div className="min-w-0">
@@ -1206,32 +1265,40 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
                         </div>
                         <p className="mt-1 truncate text-[11px] font-extrabold text-slate-800">{lesson.course_name}</p>
                         <p className="mt-0.5 text-[9px] font-semibold text-slate-500">
-                          {start?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · {lesson.room || 'Room TBA'}
+                          {classTypeName(lesson)}{lesson.class_group !== 'All' ? ` ${lesson.class_group}` : ''} · {start?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}–{end?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · {lesson.room || 'Room TBA'}
                         </p>
+                        {lesson.cancel_reason && <p className="mt-0.5 truncate text-[9px] font-semibold text-rose-600">{lesson.cancel_reason}</p>}
                       </div>
-                      <button onClick={() => onNavigate?.('timetable')} className="inline-flex h-8 min-w-[54px] shrink-0 items-center justify-center rounded-lg border border-brand-blue/20 bg-brand-blue-light/30 px-3 text-[9px] font-extrabold text-brand-blue transition-colors hover:border-brand-blue/35 hover:bg-brand-blue-light/60">
-                        View
-                      </button>
+                      {classActions(lesson)}
                     </div>
                   );
                 })}
 
-              {classesNeedingAttention.length > 0 && (
-                <div className="flex min-h-[68px] items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 transition-colors hover:border-brand-blue/25 hover:bg-slate-50/60">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
-                      <AlertTriangle className="h-4 w-4 text-amber-600" />
+              {classesNeedingAttention
+                .filter(lesson => !todayClasses.some(today => String(today.id) === String(lesson.id)))
+                .map(lesson => {
+                  const start = lesson.scheduled_start ? new Date(lesson.scheduled_start) : null;
+                  return (
+                    <div key={`review-${lesson.id}`} className="flex min-h-[68px] items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3 transition-colors hover:border-brand-blue/25 hover:bg-slate-50/60">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
+                          <AlertTriangle className="h-4 w-4 text-amber-600" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[9px] font-extrabold text-brand-blue">{lesson.course_code}</span>
+                            <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[8px] font-extrabold uppercase text-amber-700">Needs review</span>
+                          </div>
+                          <p className="mt-1 truncate text-[11px] font-extrabold text-slate-800">{classTypeName(lesson)}{lesson.class_group !== 'All' ? ` ${lesson.class_group}` : ''}</p>
+                          <p className="mt-0.5 text-[9px] font-semibold text-slate-500">
+                            {start?.toLocaleDateString([], { day: 'numeric', month: 'short' })} {start?.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · {lesson.room || 'Room TBA'}
+                          </p>
+                        </div>
+                      </div>
+                      {classActions(lesson)}
                     </div>
-                    <div className="min-w-0">
-                      <p className="text-[11px] font-extrabold text-slate-800">{classesNeedingAttention.length} classes need review</p>
-                      <p className="mt-0.5 text-[9px] font-semibold text-slate-500">Open Attendance for details.</p>
-                    </div>
-                  </div>
-                  <button onClick={() => onNavigate?.('attendance')} className="inline-flex h-8 min-w-[54px] shrink-0 items-center justify-center rounded-lg border border-brand-blue/20 bg-brand-blue-light/30 px-3 text-[9px] font-extrabold text-brand-blue transition-colors hover:border-brand-blue/35 hover:bg-brand-blue-light/60">
-                    View
-                  </button>
-                </div>
-              )}
+                  );
+                })}
 
               {activeSessions.length === 0 && todayClasses.length === 0 && classesNeedingAttention.length === 0 && (
                 <div className="py-6 text-center text-xs font-semibold text-slate-400">No class updates</div>
