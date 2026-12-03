@@ -222,6 +222,8 @@ class _StaffDashboardState extends State<StaffDashboard> {
             'room': t['schedule_room'] ?? t['room'] ?? 'TBA',
             'role': t['role'] ?? 'Lecture',
             'classGroup': t['class_group'] ?? t['classGroup'] ?? 'All',
+            // The exact timetable meeting, so "Open Attendance Gate" opens this class and not another class of the group.
+            'meetingId': t['meeting_id'],
           },
         )
         .toList();
@@ -1678,6 +1680,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
         "class_group": slot['role'] == 'Lecture'
             ? 'All'
             : (slot['classGroup'] ?? 'All'),
+        if (slot['meetingId'] != null) "meeting_id": slot['meetingId'],
       });
 
       final res = await http.post(
@@ -1996,8 +1999,10 @@ class _StaffDashboardState extends State<StaffDashboard> {
               loadRoster();
             }
 
+            // Student IDs are UUID strings. The route is PUT /sessions/attendance/{session}/{student}; the server applies the
+            // usual rules (own class, open or completed class, approved medical leave kept) and its reason is shown.
             Future<void> toggleAttendance(
-              int studentId,
+              String studentId,
               String currentStatus,
               String studentName,
             ) async {
@@ -2007,7 +2012,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
               try {
                 final res = await http.put(
                   Uri.parse(
-                    "${widget.apiBaseUrl}/sessions/$sessionId/attendance/$studentId",
+                    "${widget.apiBaseUrl}/sessions/attendance/${Uri.encodeComponent('$sessionId')}/${Uri.encodeComponent(studentId)}",
                   ),
                   headers: {
                     "Authorization": "Bearer ${widget.authToken}",
@@ -2019,7 +2024,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
                 if (res.statusCode == 200) {
                   setModalState(() {
                     final item = attendanceList.firstWhere(
-                      (s) => s['student_id'] == studentId,
+                      (s) => s['student_id']?.toString() == studentId,
                       orElse: () => null,
                     );
                     if (item != null) {
@@ -2039,6 +2044,14 @@ class _StaffDashboardState extends State<StaffDashboard> {
                       ),
                     );
                   }
+                  loadRoster();   // show what the server saved
+                } else if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(tr(_detailOf(res, 'Failed to update attendance status'))),
+                      backgroundColor: const Color(0xFFDC2626),
+                    ),
+                  );
                 }
               } catch (e) {
                 if (context.mounted) {
@@ -2305,7 +2318,7 @@ class _StaffDashboardState extends State<StaffDashboard> {
                                 ),
                                 trailing: ElevatedButton.icon(
                                   onPressed: () => toggleAttendance(
-                                    sId,
+                                    '$sId',
                                     student['status'] ?? 'absent',
                                     sName,
                                   ),

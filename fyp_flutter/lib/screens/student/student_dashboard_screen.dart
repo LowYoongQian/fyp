@@ -20,6 +20,7 @@ import 'overall_attendance_screen.dart';
 import '../system/profile_screen.dart';
 import '../system/notifications_screen.dart';
 import '../../services/live_updates.dart';
+import '../../services/class_checkin.dart';
 import '../../services/academic_calendar.dart';
 import '../../services/attendance_parity.dart';
 import '../../services/local_cache_service.dart';
@@ -435,6 +436,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           'classGroup': item['class_group'] ?? 'All',
           'isOpen': item['is_open'] ?? true,
           'alreadyCheckedIn': item['already_checked_in'] ?? false,
+          // The exact class: its timetable meeting (null for a replacement) and what the student may do now
+          // ('eligible' | 'waiting' | 'checked_in'; null from an older server).
+          'meetingId': item['meeting_id'],
+          'checkinState': item['checkin_state'],
+          'isReplacement': item['is_replacement'] ?? false,
+          'scheduledStart': item['scheduled_start'],
+          'scheduledEnd': item['scheduled_end'],
+          'room': item['room'],
         });
       }
 
@@ -1234,19 +1243,8 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                 final startDt = _parseTodayTime(startTimeStr);
                 final endDt = _parseTodayTime(endTimeStr);
 
-                final isLectureSlot = cls['group']
-                    .toString()
-                    .toLowerCase()
-                    .startsWith('l');
-
-                final activeSess = activeSessions.firstWhere(
-                  (s) =>
-                      s['courseCode'] == courseCode &&
-                      (isLectureSlot
-                          ? s['classGroup'] == 'All'
-                          : s['classGroup'] != 'All'),
-                  orElse: () => <String, dynamic>{},
-                );
+                // This slot's own open class (by meeting), never another open class of the same course and group.
+                final activeSess = openClassForSlot(cls, activeSessions) ?? <String, dynamic>{};
 
                 final bool isSessionOpen =
                     activeSess.isNotEmpty && activeSess['isOpen'] == true;
@@ -1254,8 +1252,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     ? (activeSess['sessionId'] ?? activeSess['id'])
                     : null;
 
-                final isThisSessionCheckedIn =
-                    widget.isCheckedInToday &&
+                final isThisSessionCheckedIn = activeSess.isNotEmpty
+                    ? activeSess['alreadyCheckedIn'] == true
+                    : widget.isCheckedInToday &&
                     widget.attendanceHistory.any(
                       (record) =>
                           record['courseCode'] == courseCode &&
@@ -1293,9 +1292,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                   }
                 }
 
+                final rowState = checkInState(
+                  activeSess.isEmpty ? null : activeSess,
+                  classEnded ? 'after' : classStarted ? 'active' : 'before',
+                );
                 final bool canCheckIn =
                     isSessionOpen &&
-                    classStarted &&
+                    rowState == ClassCheckInState.eligible &&
                     !classEnded &&
                     !isThisSessionCheckedIn;
 
@@ -1754,21 +1757,16 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final sessionStatus = windowStatus(todaySession);
     final sessionStartLabel = _formatDisplayTime(todaySession?['startTime']);
     final sessionEndLabel = _formatDisplayTime(todaySession?['endTime']);
-    final matchingOpenSession = activeSessions.where((session) {
-      if (todaySession == null) return false;
-      final sameCourse = session['courseCode'] == todaySession['courseCode'];
-      final sessionGroup = session['classGroup']?.toString() ?? 'All';
-      final classGroup = todaySession['classGroup']?.toString() ?? 'All';
-      return sameCourse &&
-          (sessionGroup == 'All' || sessionGroup == classGroup);
-    }).firstOrNull;
-    final hasCheckedInToday = matchingOpenSession?['alreadyCheckedIn'] == true;
+    // The exact class to check in to: today's timetable class matched by its meeting; with none open, a replacement class
+    // the server says is running now. Never "the first open class of the course" (a Tutorial and the Practical after it
+    // can both be open, the second one waiting for its start).
+    final slotClass = openClassForSlot(todaySession, activeSessions);
+    final matchingOpenSession = slotClass ?? runningUnscheduledClass(activeSessions);
+    final classState = checkInState(matchingOpenSession, slotClass == null && matchingOpenSession != null ? 'active' : sessionStatus);
+    final hasCheckedInToday = classState == ClassCheckInState.checkedIn;
     final todayCheckInTime = hasCheckedInToday ? getTodayCheckInTime() : "-";
     // A previous class check-in must not block the next class today.
-    final canClockIn =
-        sessionStatus == 'active' &&
-        matchingOpenSession != null &&
-        !hasCheckedInToday;
+    final canClockIn = classState == ClassCheckInState.eligible;
 
     final filteredLogs = widget.attendanceHistory.where((log) {
       if (_attendanceFilterIndex == 0) {
@@ -2038,7 +2036,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                           borderRadius: BorderRadius.circular(20),
                         ),
                         child: Text(
-                          tr(sessionStatus == 'active'
+                          tr(classState == ClassCheckInState.checkedIn
+                              ? 'Checked in'
+                              : classState == ClassCheckInState.eligible
+                              ? 'Check-in open'
+                              : classState == ClassCheckInState.waiting
+                              ? 'Check-in opens at class start'
+                              : sessionStatus == 'active'
                               ? 'Current class'
                               : sessionStatus == 'before'
                               ? 'Next class'
@@ -2202,7 +2206,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                               MaterialPageRoute(
                                 builder: (context) => FaceScannerScreen(
                                   title: tr('Daily Attendance Scan'),
-                                  sessionId: (matchingOpenSession ?? activeSessions.first)['sessionId'].toString(),
+                                  sessionId: matchingOpenSession!['sessionId'].toString(),
                                   authToken: widget.authToken,
                                   apiBaseUrl: ApiConfig.getEffectiveUrl(),
                                   onScanComplete:
@@ -2233,9 +2237,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                           );
                                           return;
                                         }
-                                        final session =
-                                            matchingOpenSession ??
-                                            activeSessions.first;
+                                        final session = matchingOpenSession;
                                         widget.onCheckInComplete(
                                           session['sessionId'],
                                           session['courseCode'],
@@ -2246,7 +2248,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                           extraDetails: {
                                             'challenge_token': challengeToken,
                                             'retry': openScan,
-                                            if (identical(session, matchingOpenSession)) 'timeSlot': '$sessionStartLabel - $sessionEndLabel',
+                                            if (identical(session, slotClass)) 'timeSlot': '$sessionStartLabel - $sessionEndLabel',
                                             'room': session['room'],
                                             'classGroup': session['classGroup'],
                                             'lecturerName': session['createdByName'] ?? session['lecturerName'],

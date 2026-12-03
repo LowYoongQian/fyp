@@ -1166,6 +1166,8 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
       schedule.add({
         'courseId': c['course_id'],
         'meetingId': c['id'],
+        // The real timetable meeting, matched to the open class of exactly this slot.
+        'meetingUuid': c['meeting_id'],
         'semester': c['semester'],
         'courseCode': c['course_code'] ?? 'Unknown',
         'courseName': c['course_name'] ?? 'Unknown',
