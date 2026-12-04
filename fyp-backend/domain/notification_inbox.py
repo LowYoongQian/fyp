@@ -6,7 +6,8 @@ from sqlalchemy import String, and_, case, cast, exists, false, func, or_, selec
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from db.models import AttendanceRequest, ClassSession, Lecturer, Student, User, UserNotification
+from db.models import Announcement, AttendanceRequest, ClassSession, Lecturer, Student, User, UserNotification
+from domain.announcements import student_course_notice_audience
 from utils.timeutil import iso_utc, utcnow
 
 TAB_KINDS = {
@@ -44,6 +45,24 @@ def tab_expression(role):
     return case(*rules, else_=DEFAULT_TABS[role])
 
 
+def student_announcement_notification_audience(user_id):
+    # Older or reclassified deliveries can still use the general announcement kind.
+    linked_course_notice = (
+        select(Announcement.id)
+        .where(
+            Announcement.target_scope == "course",
+            func.replace(UserNotification.dedupe_key, "-", "")
+            == "announcement:" + func.replace(cast(Announcement.id, String), "-", ""),
+        )
+        .correlate(UserNotification)
+    )
+    return or_(
+        UserNotification.kind.notin_(("course_announcement", "general_announcement")),
+        and_(UserNotification.kind == "general_announcement", ~linked_course_notice.exists()),
+        linked_course_notice.where(student_course_notice_audience(user_id)).exists(),
+    )
+
+
 def recipient_notifications(db, user):
     """An old delivery must not preserve a former role's sensitive preview."""
     query = db.query(UserNotification).filter(UserNotification.user_id == user.id)
@@ -54,7 +73,10 @@ def recipient_notifications(db, user):
     if user.role == "admin":   # correction notices: only the class's own lecturer may see or decide those requests
         query = query.filter(UserNotification.kind != "attendance_request")
     if user.role == "student":
-        query = query.filter(UserNotification.kind.notin_(("attendance_request", "class_needs_attention")))
+        query = query.filter(
+            UserNotification.kind.notin_(("attendance_request", "class_needs_attention")),
+            student_announcement_notification_audience(user.id),
+        )
     elif user.role == "lecturer":
         lecturer = db.query(Lecturer).filter(Lecturer.user_id == user.id).first()
         # Delivered notices follow today's rule: corrections of classes this lecturer teaches; never medical leave.
@@ -79,9 +101,14 @@ def responsible_correction_ids(db, lecturer_id):
 
 def inbox_counts(db, user):
     target = tab_expression(user.role)
-    counts = dict(recipient_notifications(db, user).with_entities(target, func.count(UserNotification.id)).filter(
-        UserNotification.read_at.is_(None)).group_by(target).all())
-    return {"unread_count": sum(counts.values()), "by_tab": counts}
+    counts = recipient_notifications(db, user).with_entities(
+        target,
+        func.count(UserNotification.id),
+        func.count(UserNotification.id).filter(UserNotification.read_at.is_(None)),
+    ).group_by(target).all()
+    unread_by_tab = {tab: unread for tab, _, unread in counts if unread}
+    return {"total_count": sum(total for _, total, _ in counts),
+            "unread_count": sum(unread_by_tab.values()), "by_tab": unread_by_tab}
 
 
 def public_notification(row, target):

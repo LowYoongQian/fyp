@@ -7,6 +7,7 @@ replacements inherit). Each test asserts those rules with returned IDs and datab
 Investigation probes (marked PROBE) record actual behaviour to evidence/ instead of asserting an unsettled rule.
 """
 import json
+import os
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -27,7 +28,9 @@ from domain.attendance import CREDITED_STATUSES  # noqa: E402
 from utils.timeutil import campus_now, local_offset, utcnow  # noqa: E402
 
 pytestmark = pytest.mark.filterwarnings('ignore::DeprecationWarning')
-EVIDENCE = Path(__file__).resolve().parents[2] / 'docs' / 'FINAL_QA' / 'MULTI_ASSIGNMENT_QA' / 'evidence'   # git-ignored QA output
+EVIDENCE = Path(os.environ['FYP_MA_EVIDENCE_DIR']) if os.getenv('FYP_MA_EVIDENCE_DIR') else (
+    Path(__file__).resolve().parents[2] / 'docs' / 'FINAL_QA' / 'MULTI_ASSIGNMENT_QA' / 'evidence'
+)
 EVIDENCE.mkdir(parents=True, exist_ok=True)
 
 
@@ -606,10 +609,15 @@ def test_notice_visibility_edit_delete_and_attachment(w, api):
     # Re-target to a group Yong does not teach in SM -> refused, audience unchanged.
     body = {'course_id': w['courses']['SM'], 'target_group': 'G1', 'title': 'x', 'content': 'y'}
     assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=staff(w, 'Yong')).status_code == 403
-    body['course_id'] = w['courses']['ST']                         # move to ST "G1" (allowed there): audience follows the edit
+    body['target_group'] = 'G4'                                  # Yong teaches G4 too; CN-4 still fixes the original audience
+    assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=staff(w, 'Yong')).status_code == 403
+    body['course_id'] = w['courses']['ST']                         # ST all is valid for a new notice, but not for retargeting
     body['target_group'] = 'all'
+    assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=staff(w, 'Yong')).status_code == 403
+    body.update(course_id=w['courses']['SM'], target_group='G2')
     assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=staff(w, 'Yong')).status_code == 200
-    assert delivered(notice) == users(w, 'ST', {'G1', 'G2', 'G3', 'G4'})
+    assert delivered(notice) == users(w, 'SM', {'G2'})
+    assert {n for n in STUDENTS if sees(n)} == {'A1', 'M2'}
     assert api.delete(f'/lecturers/me/course-announcements/{notice}', headers=staff(w, 'Bee')).status_code == 404
     assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=staff(w, 'Bee')).status_code == 404
     assert api.get(f'/students/me/announcements/{notice}/attachment', headers=pupil(w, 'M4')).status_code == 404
@@ -617,9 +625,7 @@ def test_notice_visibility_edit_delete_and_attachment(w, api):
 
 
 def test_legacy_rule_keeps_old_notices_but_cannot_widen_new_ones(w, api):
-    """CN-7: a pre-rule notice by Owen (designation "Lecturer", owner, no meeting) to "all" stays visible; Owen cannot publish
-    or re-target now; Hal (designation "Lecturer", Tutorial G3/G4 only) cannot reach "all" or G1 even though the earlier rule
-    would have allowed it."""
+    """CN-7: a pre-rule notice stays visible to the audience it was delivered to; Owen cannot republish or retarget it."""
     with SessionLocal.begin() as db:
         legacy = Announcement(title='Legacy notice', content='Synthetic', faculty='Course', department='Academic', priority='Medium',
                               publisher='MA Owen', target_scope='course', target_role='students',
@@ -628,6 +634,9 @@ def test_legacy_rule_keeps_old_notices_but_cannot_widen_new_ones(w, api):
         db.add(legacy)
         db.flush()
         legacy_id = legacy.id
+        db.add_all(UserNotification(user_id=user_id, kind='course_announcement', title=legacy.title, body=legacy.content,
+                                    dedupe_key=f'announcement:{legacy_id}')
+                   for user_id in users(w, 'SM', set(ENROL['SM'].values())))
     seen = {n for n in ENROL['SM'] if legacy_id in {r['id'] for r in api.get('/students/me/announcements', headers=pupil(w, n)).json()}}
     assert seen == set(ENROL['SM'])
     body = {'course_id': w['courses']['SM'], 'target_group': 'all', 'title': 'x', 'content': 'y'}

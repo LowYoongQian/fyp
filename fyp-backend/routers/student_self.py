@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from domain import timetable_access
 from domain.scheduler import lecture_meetings
-from domain.announcements import announcement_dict, visible_announcements
+from domain.announcements import announcement_dict, student_visible_announcements
 from integrations.announcement_files import attachment_response
 from db.database import get_db
 from datetime import datetime
@@ -141,47 +141,14 @@ def get_my_announcements(
     """Return published and targeted announcements for the authenticated student,
     ordered by priority (High -> Medium -> Low) and date.
     """
-    student = (
-        db.query(Student)
-        .options(joinedload(Student.programme))
-        .filter(Student.user_id == current_user.id)
-        .first()
-    )
-    if not student:
-        raise HTTPException(status_code=404, detail="Student profile not found")
-        
-    enrolled_courses = (
-            db.query(Course.course_code, Enrolment.class_group)
-            .join(Enrolment, Enrolment.course_id == Course.id)
-            .filter(Enrolment.student_id == student.id)
-            .all()
-    )
-    my_course_codes = {code for code, _group in enrolled_courses if code}
-    course_groups: dict[str, set[str]] = {}
-    for code, group in enrolled_courses:
-        if code and group:
-            course_groups.setdefault(code.upper(), set()).add(group)
-    my_prog_codes = {student.programme.code} if student.programme else set()
-
-    return [
-        announcement_dict(a) for a in
-        visible_announcements(db, "students", my_prog_codes, my_course_codes, course_groups, current_user.id)
-    ]
+    student = require_own_profile(db, Student, current_user.id, "Student")
+    return [announcement_dict(row) for row in student_visible_announcements(db, student)]
 
 
 @router.get("/announcements/{announcement_id}/attachment")
 def get_announcement_attachment(announcement_id: str, db: Session = Depends(get_db), current_user: User = Depends(require_student)):
     student = require_own_profile(db, Student, current_user.id, "Student")
-    enrolments = db.query(Course.course_code, Enrolment.class_group).join(
-        Enrolment, Enrolment.course_id == Course.id).filter(Enrolment.student_id == student.id).all()
-    courses = {code for code, _group in enrolments if code}
-    groups: dict[str, set[str]] = {}
-    for code, group in enrolments:
-        if code and group:
-            groups.setdefault(code.upper(), set()).add(group)
-    programmes = {student.programme.code} if student.programme else set()
-    visible = {str(row.id): row for row in visible_announcements(db, "students", programmes, courses, groups, current_user.id)}
-    row = visible.get(str(announcement_id))
+    row = next((row for row in student_visible_announcements(db, student) if str(row.id) == announcement_id), None)
     if not row:
         raise HTTPException(404, "Attachment not found")
     return attachment_response(row)

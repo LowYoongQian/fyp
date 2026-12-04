@@ -24,10 +24,9 @@ from db.models import (
     RiskScore,
     Student,
     User,
-    UserNotification,
 )
 from domain import timetable_access
-from domain.announcements import announcement_dict, visible_announcements
+from domain.announcements import STAFF_COURSE_NOTICE, announcement_dict, visible_announcements
 from domain.scheduler import (
     calculate_schedule,
     lecture_meetings,
@@ -577,6 +576,7 @@ def create_course_announcement(
         priority=priority if priority in {"High", "Medium", "Low"} else "Medium",
         publisher=lecturer.name, publish_start=publish_start, publish_end=publish_end,
         target_scope="course", target_role="students", target_course_code=course.course_code,
+        target_audience=STAFF_COURSE_NOTICE,
         target_group=target_group, creator_user_id=current_user.id, external_link=(external_link or "").strip() or None)
     if attachment:
         mime_type = (attachment.content_type or "").lower()
@@ -622,6 +622,10 @@ def update_course_announcement(
     publish_start, publish_end = _naive_utc(publish_start), _naive_utc(publish_end)
     row = _owned_announcement(db, announcement_id, current_user.id)
     course = _notice_course(db, lecturer, course_id, target_group)
+    original_group = row.target_group or "all"
+    if (course.course_code.upper() != (row.target_course_code or "").upper()
+            or (target_group != original_group and not (target_group.lower() == original_group.lower() == "all"))):
+        raise HTTPException(403, "The original course and audience cannot be changed")
     if not title.strip() or not content.strip():
         raise HTTPException(400, "Title and message are required")
     if publish_start and publish_end and publish_end <= publish_start:
@@ -629,7 +633,6 @@ def update_course_announcement(
     row.title, row.content = title.strip(), content.strip()
     row.priority = priority if priority in {"High", "Medium", "Low"} else "Medium"
     row.publish_start, row.publish_end = publish_start, publish_end
-    row.target_course_code, row.target_group = course.course_code, target_group
     row.external_link = (external_link or "").strip() or None
     if attachment:
         mime_type = (attachment.content_type or "").lower()
@@ -645,7 +648,7 @@ def update_course_announcement(
             raise HTTPException(503, "File upload failed") from exc
         row.attachment_path, row.attachment_name = path, os.path.basename(attachment.filename or "attachment")
         row.attachment_mime_type, row.attachment_size = mime_type, len(data)
-    db.query(UserNotification).filter(UserNotification.dedupe_key == f"announcement:{row.id}").delete(synchronize_session=False)
+    # Existing inbox deliveries are evidence for CN-7. Keep their original rows and read state.
     recipient_count = _notify_course(db, row, course)
     db.commit()
     db.refresh(row)

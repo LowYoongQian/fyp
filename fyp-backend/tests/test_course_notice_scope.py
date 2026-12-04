@@ -13,16 +13,21 @@ Cast (on top of test_finalized_business_rules' world; synthetic qa_migration_* d
   Tan  "Tutor":     Tutorial G1.   Wong "Practical": Practical G2.
   Owen "Lecturer":  owns both courses, no class meeting (no teaching assignment).
 """
+import json
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from test_finalized_business_rules import bearer, world  # noqa: F401  (fixture)
+from test_finalized_business_rules import bearer, verify_standalone_database, world  # noqa: F401  (fixtures)
 from db.database import SessionLocal
-from db.models import Announcement, ClassMeeting, Enrolment, Lecturer, Student, TeachingRuleVersion, User, UserNotification
-from routers import attendance_features, lecturers, student_self
+from db.models import Announcement, ClassMeeting, Course, Enrolment, Lecturer, Student, TeachingRuleVersion, User, UserNotification
+from domain import announcements
+from integrations import announcement_files
+from routers import admin_config, attendance_features, lecturers, student_self
+from utils.timeutil import utcnow
 
 pytestmark = pytest.mark.filterwarnings('ignore::DeprecationWarning')
 
@@ -30,7 +35,7 @@ pytestmark = pytest.mark.filterwarnings('ignore::DeprecationWarning')
 @pytest.fixture
 def api():
     app = FastAPI()
-    for module in (lecturers, student_self, attendance_features):
+    for module in (lecturers, student_self, attendance_features, admin_config):
         app.include_router(module.router)
     with TestClient(app, raise_server_exceptions=False) as test_client:
         yield test_client
@@ -154,12 +159,17 @@ def test_two_assignments_for_the_same_group_notify_each_student_once_example_c(c
     notice = created(publish(api, w, 'Cy', 'G2'))
     assert notified(notice) == students(w, 'Ali')
     # Reading the inbox (which back-fills deliveries) and re-saving the notice must not add a second delivery.
-    assert api.get('/notifications', headers=bearer(w['students']['Ali'][0])).status_code == 200
+    student_headers = bearer(w['students']['Ali'][0])
+    inbox = api.get('/notifications', headers=student_headers)
+    assert inbox.status_code == 200
+    delivery_id = next(item['id'] for item in inbox.json() if item['payload'].get('announcement_id') == notice)
+    assert api.patch(f'/notifications/{delivery_id}/read', headers=student_headers).status_code == 200
     body = {'course_id': w['courses'][0], 'target_group': 'G2', 'title': 'Edited', 'content': 'Still synthetic.'}
     assert api.put(f'/lecturers/me/course-announcements/{notice}', data=body, headers=bearer(w['staff']['Cy'][0])).status_code == 200
-    assert api.get('/notifications', headers=bearer(w['students']['Ali'][0])).status_code == 200
+    assert api.get('/notifications', headers=student_headers).status_code == 200
     with SessionLocal() as db:
         assert db.query(UserNotification).filter_by(user_id=w['students']['Ali'][0], dedupe_key=f'announcement:{notice}').count() == 1
+        assert db.get(UserNotification, delivery_id).read_at is not None
     assert publish(api, w, 'Cy', 'all').status_code == 403
 
 
@@ -222,22 +232,257 @@ def test_students_outside_the_audience_cannot_reach_the_notice(cast, api):
     assert owner.json()['detail'] == 'This notification has no detail view.'
 
 
-def test_existing_notices_and_admin_permissions_are_unchanged(cast, api):
-    """No retroactive change: a notice published under the earlier rule (designation "Lecturer" + assigned course) and an
-    administrator's course notice still reach their audience; admins still cannot use the staff publishing endpoints."""
+def test_scheduled_notice_cannot_deliver_after_assignment_removal(cast, api, monkeypatch):
+    w = cast
+    now = utcnow()
+    course_id = w['courses'][0]
+    headers = bearer(w['staff']['Lee'][0])
+    monkeypatch.setattr(lecturers, 'upload_announcement_file', lambda *args: None)
+    monkeypatch.setattr(announcement_files, 'download', lambda _: b'synthetic PDF')
+    data = {'course_id': course_id, 'target_group': 'G2', 'title': 'Scheduled', 'content': 'Synthetic',
+            'publish_start': (now + timedelta(hours=1)).isoformat()}
+    pending = created(api.post('/lecturers/me/course-announcements', data=data, headers=headers,
+                               files={'attachment': ('synthetic.pdf', b'synthetic PDF', 'application/pdf')}))
+    data.pop('publish_start')
+    delivered = created(api.post('/lecturers/me/course-announcements', data=data, headers=headers,
+                                 files={'attachment': ('synthetic.pdf', b'synthetic PDF', 'application/pdf')}))
+    assert notified(pending) == set()
+    assert notified(delivered) == students(w, 'Ali')
+
+    # Remove the qualifying teaching scope while retaining the earlier rule's course ownership and designation.
+    lee = w['staff']['Lee'][1]
+    with SessionLocal.begin() as db:
+        db.get(Course, course_id).lecturer_id = lee
+        db.query(ClassMeeting).filter_by(course_id=course_id, lecturer_id=lee).update({'lecturer_id': None})
+        db.get(Announcement, pending).publish_start = now
+    assert course_id not in options(api, w, 'Lee')
+
+    for name in ('Bea', 'Cai', 'Ali'):
+        student = bearer(w['students'][name][0])
+        assert not sees(api, w, name, pending)
+        for path in ('/notifications', '/notifications/inbox'):
+            inbox = api.get(path, headers=student)
+            assert inbox.status_code == 200, inbox.text
+            items = inbox.json() if path == '/notifications' else inbox.json()['items']
+            assert all(item['payload'].get('announcement_id') != pending for item in items)
+        assert api.get(f'/students/me/announcements/{pending}/attachment', headers=student).status_code == 404
+        assert sees(api, w, name, delivered) == (name == 'Ali')
+        attachment = api.get(f'/students/me/announcements/{delivered}/attachment', headers=student)
+        assert attachment.status_code == (200 if name == 'Ali' else 404)
+        if name == 'Ali':
+            assert attachment.content == b'synthetic PDF'
+    assert notified(pending) == set()
+
+
+def test_scheduled_notice_reaches_only_its_group_at_publication(cast, api, monkeypatch):
+    w = cast
+    publish_at = utcnow() + timedelta(hours=1)
+    notice = created(api.post('/lecturers/me/course-announcements', headers=bearer(w['staff']['Cy'][0]),
+                              data={'course_id': w['courses'][0], 'target_group': 'G2', 'title': 'Scheduled',
+                                    'content': 'Synthetic', 'publish_start': publish_at.isoformat()}))
+    assert notified(notice) == set()
+    assert not sees(api, w, 'Ali', notice)
+    monkeypatch.setattr(announcements, 'utcnow', lambda: publish_at)
+    for name in ('Ali', 'Bea', 'Cai'):
+        assert sees(api, w, name, notice) == (name == 'Ali')
+        inbox = api.get('/notifications/inbox', headers=bearer(w['students'][name][0]))
+        assert inbox.status_code == 200, inbox.text
+        assert any(item['payload'].get('announcement_id') == notice for item in inbox.json()['items']) == (name == 'Ali')
+    assert notified(notice) == students(w, 'Ali')
+
+
+@pytest.mark.parametrize('creator,authorized', [('Owen', False), ('promoted', False), (None, False), ('Lee', True)])
+def test_historical_notice_without_delivery_evidence_requires_current_scope(cast, api, monkeypatch, creator, authorized):
+    """Option A uses current scope for an unverified row, including an unknown creator."""
+    w = cast
+    monkeypatch.setattr(announcement_files, 'download', lambda _: b'historical PDF')
+    with SessionLocal.begin() as db:
+        code = db.get(Course, w['courses'][0]).course_code
+        if creator == 'promoted':
+            creator = 'Owen'
+            db.get(User, w['staff'][creator][0]).role = 'admin'
+        old = Announcement(title='Earlier', content='Unverified publication.', faculty='Course', department='Academic',
+                           publisher='Legacy staff', target_scope='course', target_role='students', target_course_code=code,
+                           target_group='G2', creator_user_id=w['staff'][creator][0] if creator else None,
+                           created_at=utcnow() - timedelta(days=10), attachment_path='legacy/original.pdf')
+        db.add(old)
+        db.flush()
+        old = old.id
+    for name in ('Bea', 'Ali', 'Cai'):
+        allowed = authorized and name == 'Ali'
+        headers = bearer(w['students'][name][0])
+        assert sees(api, w, name, old) == allowed
+        attachment = api.get(f'/students/me/announcements/{old}/attachment', headers=headers)
+        assert attachment.status_code == (200 if allowed else 404)
+        if allowed:
+            assert attachment.content == b'historical PDF'
+        inbox = api.get('/notifications/inbox', headers=headers)
+        assert inbox.status_code == 200, inbox.text
+        assert all(item['payload'].get('announcement_id') != old for item in inbox.json()['items'])
+    assert notified(old) == set()
+    with SessionLocal() as db:
+        row = db.get(Announcement, old)
+        assert (row.target_course_code, row.target_group, row.attachment_path) == (code, 'G2', 'legacy/original.pdf')
+
+
+@pytest.mark.parametrize('creator_known', [True, False])
+def test_existing_delivered_and_admin_notices_remain_visible(cast, api, monkeypatch, creator_known):
+    w = cast
+    monkeypatch.setattr(announcement_files, 'download', lambda _: b'original historical PDF')
+    with SessionLocal.begin() as db:
+        code = db.get(Course, w['courses'][0]).course_code
+        old = Announcement(title='Earlier', content='Previously delivered.', faculty='Course', department='Academic',
+                           publisher='FBR Owen', target_scope='course', target_role='students', target_course_code=code,
+                           target_group='all', creator_user_id=w['staff']['Owen'][0] if creator_known else None,
+                           attachment_path='legacy/original.pdf', attachment_mime_type='application/pdf')
+        admin = Announcement(title='Admin', content='From the office.', faculty='Course', department='Academic',
+                             publisher='ADMIN', target_scope='course', target_role='students', target_course_code=code,
+                             target_group='G2', creator_user_id=w['admin'])
+        db.add_all([old, admin])
+        db.flush()
+        old_id, admin_id = old.id, admin.id
+        delivery = UserNotification(user_id=w['students']['Ali'][0], kind='course_announcement',
+                                    title=old.title, body=old.content, dedupe_key=f'announcement:{old.id}',
+                                    payload=json.dumps({'announcement_id': old.id}))
+        db.add(delivery)
+        db.flush()
+        delivery_id = delivery.id
+    for name in ('Bea', 'Ali', 'Cai'):
+        allowed = name == 'Ali'
+        headers = bearer(w['students'][name][0])
+        assert sees(api, w, name, old_id) == allowed
+        inbox = api.get('/notifications/inbox', headers=headers)
+        assert inbox.status_code == 200, inbox.text
+        assert any(item['id'] == delivery_id for item in inbox.json()['items']) == allowed
+        attachment = api.get(f'/students/me/announcements/{old_id}/attachment', headers=headers)
+        assert attachment.status_code == (200 if allowed else 404)
+        if allowed:
+            assert attachment.content == b'original historical PDF'
+    assert notified(old_id) == students(w, 'Ali')
+    assert sees(api, w, 'Ali', admin_id) and not sees(api, w, 'Bea', admin_id)
+    assert api.get('/lecturers/me/course-announcement-options', headers=bearer(w['admin'])).status_code == 403
+
+
+def test_admin_publication_keeps_verifiable_provenance(cast, api):
     w = cast
     with SessionLocal.begin() as db:
-        code = db.execute(__import__('sqlalchemy').text('SELECT course_code FROM courses WHERE id = :id'),
-                          {'id': w['courses'][0]}).scalar()
-        old = Announcement(title='Earlier', content='Published before G-08.', faculty='Course', department='Academic',
-                           publisher='FBR Owen', target_scope='course', target_role='students', target_course_code=code,
-                           target_group='all', creator_user_id=w['staff']['Owen'][0])
-        admins = Announcement(title='Admin', content='From the office.', faculty='Course', department='Academic',
-                              publisher='ADMIN', target_scope='course', target_role='students', target_course_code=code,
-                              target_group='G2', creator_user_id=w['admin'])
-        db.add_all([old, admins])
+        teacher = db.get(Lecturer, w['staff']['Owen'][1])
+        teacher.role = 'Admin'
+        db.get(User, teacher.user_id).role = 'admin'
+        code = db.get(Course, w['courses'][0]).course_code
+    notice_id = created(api.post('/admin/announcements', headers=bearer(w['staff']['Owen'][0]),
+                                 json={'title': 'Admin', 'content': 'Original G2 notice', 'faculty': 'Course',
+                                       'department': 'Academic', 'target_scope': 'course', 'target_role': 'students',
+                                       'target_course_code': code, 'target_group': 'G2'}))
+    with SessionLocal.begin() as db:
+        db.get(Announcement, notice_id).creator_user_id = None  # creator FK after deletion
+    assert sees(api, w, 'Ali', notice_id)
+    assert not sees(api, w, 'Bea', notice_id)
+    assert not sees(api, w, 'Cai', notice_id)
+
+
+@pytest.mark.parametrize('change,historical,delivery_kind', [
+    pytest.param('transfer', False, 'course_announcement', id='current-transfer'),
+    pytest.param('withdrawal', False, 'course_announcement', id='current-withdrawal'),
+    pytest.param('transfer', True, 'course_announcement', id='historical-transfer'),
+    pytest.param('withdrawal', True, 'course_announcement', id='historical-withdrawal'),
+    pytest.param('transfer', False, 'general_announcement', id='general-kind-linked-to-course'),
+])
+def test_course_notice_audience_follows_current_enrolment(cast, api, monkeypatch, change, historical, delivery_kind):
+    w = cast
+    course_id = w['courses'][0]
+    monkeypatch.setattr(lecturers, 'upload_announcement_file', lambda *args: None)
+    monkeypatch.setattr(announcement_files, 'download', lambda _: b'authorized PDF')
+    with SessionLocal.begin() as db:
+        db.query(Enrolment).filter_by(student_id=w['students']['Bea'][1], course_id=course_id).one().class_group = 'G2'
+    if historical:
+        with SessionLocal.begin() as db:
+            notice = Announcement(title='Private G2 notice', content='G2-only preview', faculty='Course', department='Academic',
+                                  publisher='FBR Owen', creator_user_id=w['staff']['Owen'][0],
+                                  target_scope='course', target_role='students', target_course_code=db.get(Course, course_id).course_code,
+                                  target_group='G2', attachment_path='legacy/g2.pdf', created_at=utcnow() - timedelta(days=10))
+            db.add(notice)
+            db.flush()
+            notice_id = notice.id
+            for student in ('Ali', 'Bea'):
+                db.add(UserNotification(user_id=w['students'][student][0], kind='course_announcement', title=notice.title,
+                                        body=notice.content, dedupe_key=f'announcement:{notice_id}',
+                                        payload=json.dumps({'announcement_id': notice_id})))
+    else:
+        notice_id = created(api.post('/lecturers/me/course-announcements', headers=bearer(w['staff']['Cy'][0]),
+                                     data={'course_id': course_id, 'target_group': 'G2',
+                                           'title': 'Private G2 notice', 'content': 'G2-only preview'},
+                                     files={'attachment': ('g2.pdf', b'authorized PDF', 'application/pdf')}))
+
+    with SessionLocal.begin() as db:
+        delivered = db.query(UserNotification).filter_by(dedupe_key=f'announcement:{notice_id}').all()
+        deliveries = {row.user_id: row.id for row in delivered}
+        for row in delivered:
+            row.kind = delivery_kind
+        other = UserNotification(user_id=w['students']['Ali'][0], kind='general_announcement', title='General update',
+                                 body='Keep this unrelated notification visible', dedupe_key='synthetic-general-update')
+        db.add(other)
         db.flush()
-        old, admins = old.id, admins.id
-    assert all(sees(api, w, name, old) for name in ('Bea', 'Ali', 'Cai'))
-    assert sees(api, w, 'Ali', admins) and not sees(api, w, 'Bea', admins)
-    assert api.get('/lecturers/me/course-announcement-options', headers=bearer(w['admin'])).status_code == 403
+        other_id = other.id
+    ali = bearer(w['students']['Ali'][0])
+    ali_delivery = deliveries[w['students']['Ali'][0]]
+    if historical:
+        assert api.patch(f'/notifications/{ali_delivery}/read', headers=ali).status_code == 200
+
+    def check_access(name, allowed):
+        headers = bearer(w['students'][name][0])
+        delivered_id = deliveries.get(w['students'][name][0])
+        legacy = api.get('/notifications', headers=headers)
+        inbox = api.get('/notifications/inbox', headers=headers)
+        assert legacy.status_code == inbox.status_code == 200
+        for response, items in ((legacy, legacy.json()), (inbox, inbox.json()['items'])):
+            assert any(row['payload'].get('announcement_id') == notice_id for row in items) == allowed
+            if not allowed:
+                assert 'Private G2 notice' not in response.text
+                assert 'G2-only preview' not in response.text
+        assert sees(api, w, name, notice_id) == allowed
+        attachment = api.get(f'/students/me/announcements/{notice_id}/attachment', headers=headers)
+        assert attachment.status_code == (200 if allowed else 404)
+        if allowed:
+            assert attachment.content == b'authorized PDF'
+        if delivered_id:
+            detail = api.get(f'/notifications/{delivered_id}/detail', headers=headers)
+            assert detail.status_code == 404
+            assert detail.json()['detail'] == ('This notification has no detail view.' if allowed else 'Notification not found.')
+        return inbox.json()
+
+    before = check_access('Ali', True)
+    first_page = api.get('/notifications/inbox', params={'limit': 1}, headers=ali).json()
+    cursor = first_page['next_cursor']
+    assert cursor is not None
+    second_page = api.get('/notifications/inbox', params={
+        'limit': 1, 'before': cursor['before'], 'before_id': cursor['before_id'],
+    }, headers=ali).json()
+    assert first_page['total_count'] == second_page['total_count'] == before['total_count']
+    with SessionLocal.begin() as db:
+        delivery = db.get(UserNotification, ali_delivery)
+        original = (delivery.title, delivery.body, delivery.read_at, delivery.created_at)
+        link = db.query(Enrolment).filter_by(student_id=w['students']['Ali'][1], course_id=course_id).one()
+        if change == 'transfer':
+            link.class_group = 'G1'
+        else:
+            db.delete(link)
+    after = check_access('Ali', False)
+    assert after['total_count'] == before['total_count'] - 1
+    assert after['unread_count'] == before['unread_count'] - (0 if historical else 1)
+    assert sum(after['by_tab'].values()) == after['unread_count']
+    assert other_id in {row['id'] for row in after['items']}
+    after_cursor = api.get('/notifications/inbox', params={
+        'limit': 1, 'before': cursor['before'], 'before_id': cursor['before_id'],
+    }, headers=ali).json()
+    assert after_cursor['total_count'] == after['total_count']
+    assert 'Private G2 notice' not in json.dumps(after_cursor['items'])
+    assert api.patch(f'/notifications/{ali_delivery}/read', headers=ali).status_code == 404
+    assert api.patch('/notifications/read', headers=ali, json={'ids': [ali_delivery]}).json()['marked_count'] == 0
+    assert check_access('Bea', True)['total_count'] >= 1
+    check_access('Cai', False)
+    with SessionLocal() as db:
+        delivery = db.get(UserNotification, ali_delivery)
+        assert (delivery.title, delivery.body, delivery.read_at, delivery.created_at) == original
+        assert db.get(Announcement, notice_id).attachment_path
+    assert notified(notice_id) == students(w, 'Ali', 'Bea')

@@ -19,8 +19,11 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 _url = urlsplit(os.environ.get('DATABASE_URL', ''))
-if not (_url.hostname == '127.0.0.1' and _url.port == 56422 and re.fullmatch(r'/qa_migration_[0-9a-f]{12}', _url.path)):
-    raise RuntimeError('Multi-Assignment QA runs only on a fresh synthetic qa_migration_* database (127.0.0.1:56422)')
+_standalone = _url.port == 55432 and _url.path == '/fyp_qa'
+if _url.hostname != '127.0.0.1' or not (
+    _standalone or (_url.port == 56422 and re.fullmatch(r'/qa_migration_[0-9a-f]{12}', _url.path))
+):
+    raise RuntimeError('Multi-Assignment QA requires a fresh synthetic database on loopback')
 os.environ['PYTHON_DOTENV_DISABLED'] = '1'
 for _key in ('OPENROUTER_API_KEY', 'RESEND_API_KEY', 'FCM_CREDENTIALS_JSON'):
     os.environ[_key] = ''
@@ -69,6 +72,9 @@ def build_world(password_hash='unused', email_domain='test.invalid', marker=None
     weekday = DAYS[today.weekday()]
     w = dict(marker=marker, today=today, staff={}, students={}, courses={}, meetings={}, sessions={}, admin=None)
     with SessionLocal.begin() as db:
+        if _standalone:
+            marker_value = db.scalar(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=current_database()"))
+            assert marker_value == 'FYP R1-R4 DEVELOPER REGRESSION ONLY'
         programme = Programme(name=f'MAQA {marker}', code=f'MA{marker.upper()}')
         db.add(programme)
         db.flush()

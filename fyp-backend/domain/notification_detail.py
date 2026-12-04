@@ -10,6 +10,7 @@ import re
 from fastapi import HTTPException
 
 from db.models import AttendanceRequest, ClassMeeting, ClassSession, Course, Enrolment, Lecturer, Student, UserNotification
+from domain.notification_inbox import student_announcement_notification_audience
 from domain.risk_access import responsible_for_class
 from utils.db_helpers import my_course_ids
 from utils.timeutil import iso_utc
@@ -90,7 +91,10 @@ def _request_item(row, course, student, viewer):
 
 
 def notification_detail(db, user, notification_id):
-    row = db.query(UserNotification).filter(UserNotification.id == notification_id, UserNotification.user_id == user.id).first()
+    query = db.query(UserNotification).filter(UserNotification.id == notification_id, UserNotification.user_id == user.id)
+    if user.role == "student":
+        query = query.filter(student_announcement_notification_audience(user.id))
+    row = query.first()
     if not row:
         raise HTTPException(404, "Notification not found.")
     data = _payload(row)

@@ -18,6 +18,7 @@ from schemas import (
     CampusNetworkCreate, CampusNetworkUpdate, CampusNetworkResponse,
     SecuritySettingsUpdate, MessageResponse
 )
+from domain.announcements import ADMIN_NOTICE
 from domain.audit import log_audit_event
 
 router = APIRouter(prefix="/admin", tags=["Admin Config"])
@@ -49,6 +50,7 @@ def create_announcement(body: AnnouncementCreate, db: Session = Depends(get_db),
         target_programme_code=body.target_programme_code if body.target_scope == "programme" else None,
         target_course_code=body.target_course_code if body.target_scope == "course" else None,
         target_group=body.target_group if body.target_scope == "course" else None,
+        target_audience=ADMIN_NOTICE,
         external_link=body.external_link,
         creator_user_id=current_user.id,
     )

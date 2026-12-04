@@ -21,7 +21,7 @@ from db.models import (
 from domain.attendance import CREDITED_STATUSES, attendance_status, session_hours, require_session_enrolment
 from domain.scheduler import get_course_group_slots, session_checkin_state
 from domain import semesters, timetable_access
-from domain.announcements import visible_announcements
+from domain.announcements import student_visible_announcements, visible_announcements
 from domain.timetable_access import NOT_CURRENT, teaching_course_ids
 from domain.risk_access import class_lecturer_id, responsible_for_class
 from utils.db_helpers import my_course_ids, require_own_profile
@@ -50,15 +50,7 @@ def add_notification(db: Session, user_id: str, kind: str, title: str, body: str
 
 
 def ensure_course_announcement_notifications(db: Session, user: User, student: Student) -> None:
-    enrolments = db.query(Course.course_code, Enrolment.class_group).join(
-        Enrolment, Enrolment.course_id == Course.id).filter(Enrolment.student_id == student.id).all()
-    courses = {code for code, _group in enrolments if code}
-    groups: dict[str, set[str]] = {}
-    for code, group in enrolments:
-        if code and group:
-            groups.setdefault(code.upper(), set()).add(group)
-    programmes = {student.programme.code} if getattr(student, "programme", None) else set()
-    for row in visible_announcements(db, "students", programmes, courses, groups, user.id):
+    for row in student_visible_announcements(db, student):
         if not row.creator_user_id or not _new_announcement_event(user, row):
             continue
         add_notification(db, user.id, "course_announcement" if row.target_scope == "course" else "general_announcement", row.title,
@@ -596,7 +588,7 @@ def notification_inbox(limit: int = Query(30, ge=1, le=50), before: datetime | N
         db.commit()
     now = utcnow()
     if not current_user.notifications_enabled or not current_user.in_app_notifications:
-        return {"items": [], "unread_count": 0, "by_tab": {}, "snapshot_at": iso_utc(now), "next_cursor": None}
+        return {"items": [], "total_count": 0, "unread_count": 0, "by_tab": {}, "snapshot_at": iso_utc(now), "next_cursor": None}
     target = tab_expression(current_user.role)
     query = recipient_notifications(db, current_user).add_columns(target).populate_existing()
     if cursor:
