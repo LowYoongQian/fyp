@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.15
+
+- Students can check in to the exact class shown on Android, including an active replacement while another class is still waiting to start.
+- If staff have marked a student absent, Android directs the student to contact their lecturer for a correction.
+- Staff can save attendance edits from Android for classes they teach. Approved medical leave stays protected, and leave approval preserves recorded presence.
+- Students can submit one medical leave request for a date range covering eligible classes across their enrolled courses.
+- Course notices keep their original course and group when edited. After a student changes groups or withdraws, out-of-scope notices disappear from their inbox and their attachments are inaccessible.
+
 ## Saved attendance bar over the dashboard scene — 2026-11-23 18:30
 - In the mobile app, the "Saved attendance attempts" bar no longer sits on a plain grey band: the dashboard's sky and hills now continue behind it, and the bar is a solid card with a soft shadow, lined up with the cards above. Tapping it and Retry work as before. ChatGPT review pending.
 
