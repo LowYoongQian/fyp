@@ -1,57 +1,112 @@
-/// Which open class a student's timetable slot is, and what the student may do with it.
-///
-/// Several classes can be open at once: a running Tutorial and the Practical after it (opened up to an hour early), or a
-/// Lecture and a tutorial. A timetable slot is therefore matched to its own class by its meeting ID, never to "the first
-/// open class of the course and group". A replacement class has no weekly slot; it is offered while the server says it is
-/// running. Open-class maps come from `/students/me/active-sessions` (keys: meetingId, checkinState, alreadyCheckedIn,
-/// courseCode, classGroup); slot maps from the student timetable (keys: meetingUuid, courseCode, classGroup).
+/// Selects check-in sessions from the server and keeps their display details with their IDs.
 library;
 
-enum ClassCheckInState { notOpen, waiting, eligible, checkedIn, ended }
-
-/// The server reports each class's state since the exact-class release; an older server sends none.
-bool _serverHasStates(List<Map<String, dynamic>> open) => open.any((c) => c['checkinState'] != null);
+enum ClassCheckInState {
+  notOpen,
+  waiting,
+  eligible,
+  checkedIn,
+  markedAbsent,
+  recorded,
+  ended,
+}
 
 /// The open class that IS this timetable slot, or null.
-Map<String, dynamic>? openClassForSlot(Map<String, dynamic>? slot, List<Map<String, dynamic>> open) {
-  if (slot == null || open.isEmpty) return null;
-  final meeting = slot['meetingUuid']?.toString();
-  if (meeting != null && meeting.isNotEmpty && _serverHasStates(open)) {
-    for (final c in open) {
-      if (c['meetingId']?.toString() == meeting) return c;
-    }
-    return null;
-  }
-  // An older server (no meeting or state per class) or a slot cached before this release: the old course + group match,
-  // limited to a class that is not waiting for its start. The server lists running classes first.
-  final group = slot['classGroup']?.toString() ?? 'All';
+Map<String, dynamic>? openClassForSlot(
+  Map<String, dynamic>? slot,
+  List<Map<String, dynamic>> open,
+) {
+  final meeting = slot?['meetingUuid']?.toString();
+  if (meeting == null || meeting.isEmpty) return null;
+  Map<String, dynamic>? match;
   for (final c in open) {
-    final classGroup = c['classGroup']?.toString() ?? 'All';
-    if (c['courseCode'] == slot['courseCode'] && (classGroup == 'All' || classGroup == group) && c['checkinState'] != 'waiting') {
-      return c;
-    }
+    if (c['meetingId']?.toString() != meeting) continue;
+    if (match != null) return null;
+    match = c;
   }
-  return null;
+  return match;
 }
 
-/// A replacement (or older) class with no weekly slot that the student can check in to right now, or null.
-Map<String, dynamic>? runningUnscheduledClass(List<Map<String, dynamic>> open) {
-  for (final c in open) {
-    if (c['meetingId'] == null && (c['checkinState'] == 'eligible' || c['checkinState'] == 'checked_in')) return c;
+Map<String, dynamic>? primaryCheckInClass(
+  Map<String, dynamic>? slot,
+  List<Map<String, dynamic>> open,
+  DateTime now,
+) {
+  final matched = openClassForSlot(slot, open);
+  if (matched != null &&
+      liveCheckInState(matched, now) == ClassCheckInState.eligible) {
+    return matched;
   }
-  return null;
+  for (final c in open) {
+    if (liveCheckInState(c, now) == ClassCheckInState.eligible) return c;
+  }
+  return matched ?? (open.isEmpty ? null : open.first);
 }
 
-/// What the student may do. `slotStatus` is the timetable window ('before' | 'active' | 'after' | 'none'), used when there
-/// is no open class, or when an older server sends no state.
-ClassCheckInState checkInState(Map<String, dynamic>? openClass, String slotStatus) {
-  if (openClass == null) return slotStatus == 'after' ? ClassCheckInState.ended : ClassCheckInState.notOpen;
-  if (openClass['alreadyCheckedIn'] == true || openClass['checkinState'] == 'checked_in') return ClassCheckInState.checkedIn;
-  switch (openClass['checkinState']) {
+DateTime? checkInCampusTime(Object? value) {
+  final parsed = DateTime.tryParse(value?.toString() ?? '');
+  if (parsed == null) return null;
+  final utc = parsed.isUtc
+      ? parsed
+      : DateTime.utc(
+          parsed.year,
+          parsed.month,
+          parsed.day,
+          parsed.hour,
+          parsed.minute,
+          parsed.second,
+        );
+  return utc.add(const Duration(hours: 8));
+}
+
+String liveCheckInWindow(Map<String, dynamic> session, DateTime now) {
+  final start = checkInCampusTime(session['scheduledStart']);
+  final end = checkInCampusTime(session['scheduledEnd']);
+  if (start == null || end == null || !end.isAfter(start)) return 'none';
+  if (now.isBefore(start)) return 'before';
+  return now.isBefore(end) ? 'active' : 'after';
+}
+
+Map<String, dynamic> checkInClassDetails(Map<String, dynamic> session) {
+  String? clock(Object? value) {
+    final time = checkInCampusTime(value);
+    if (time == null) return null;
+    return '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+  }
+
+  return {
+    ...session,
+    'startTime': clock(session['scheduledStart']),
+    'endTime': clock(session['scheduledEnd']),
+    'group': session['isReplacement'] == true
+        ? 'Replacement class'
+        : session['role'],
+  };
+}
+
+ClassCheckInState liveCheckInState(Map<String, dynamic> session, DateTime now) {
+  switch (session['checkinState']) {
+    case 'marked_absent':
+      return ClassCheckInState.markedAbsent;
+    case 'checked_in':
+      return ClassCheckInState.checkedIn;
+    case 'recorded':
+      return ClassCheckInState.recorded;
     case 'eligible':
-      return ClassCheckInState.eligible;
+      if (session['sessionId']?.toString().isNotEmpty != true ||
+          session['isOpen'] == false ||
+          session['alreadyCheckedIn'] == true) {
+        return ClassCheckInState.notOpen;
+      }
+      return switch (liveCheckInWindow(session, now)) {
+        'active' => ClassCheckInState.eligible,
+        'before' => ClassCheckInState.waiting,
+        'after' => ClassCheckInState.ended,
+        _ => ClassCheckInState.notOpen,
+      };
     case 'waiting':
       return ClassCheckInState.waiting;
+    default:
+      return ClassCheckInState.notOpen;
   }
-  return slotStatus == 'active' ? ClassCheckInState.eligible : slotStatus == 'before' ? ClassCheckInState.waiting : ClassCheckInState.ended;
 }

@@ -14,7 +14,7 @@ from db.models import (
     Student,
     UserNotification,
 )
-from domain.attendance import preserve_approved_leave, require_editable_class
+from domain.attendance import lock_attendance_class, preserve_approved_leave, require_editable_class
 from utils.timeutil import local_offset, utcnow
 
 
@@ -28,7 +28,7 @@ def _credit_leave(db, request, session):
     record = db.query(AttendanceRecord).filter(
         AttendanceRecord.student_id == request.student_id,
         AttendanceRecord.session_id == session.id,
-    ).first()
+    ).populate_existing().first()
     if record and record.status not in ("absent", "mc_pending", "mc_rejected"):
         return
     if not record:
@@ -41,6 +41,7 @@ def _credit_leave(db, request, session):
 
 
 def apply_approved_medical_leave(db, session):
+    """Credit a completed class while the caller holds its class lock."""
     start = session.scheduled_start or session.opened_at
     if session.status != "completed" or not start:
         return
@@ -70,7 +71,7 @@ def review_attendance_request(db, row, decision, reviewer_id, note):
     db.flush()
     if decision == "approved":
         if row.session_id:
-            session = db.get(ClassSession, row.session_id)
+            session = lock_attendance_class(db, row.session_id)
             if session is None:
                 raise HTTPException(409, "The class for this request no longer exists")
             if row.request_type == "leave":
@@ -80,7 +81,7 @@ def review_attendance_request(db, row, decision, reviewer_id, note):
                 record = db.query(AttendanceRecord).filter(
                     AttendanceRecord.student_id == row.student_id,
                     AttendanceRecord.session_id == row.session_id,
-                ).first()
+                ).populate_existing().first()
                 preserve_approved_leave(record)
                 if not record:
                     record = AttendanceRecord(student_id=row.student_id, session_id=row.session_id)

@@ -20,7 +20,7 @@ from db.models import (
     Student,
     User,
 )
-from domain.attendance import attendance_status, preserve_approved_leave, require_editable_class, require_session_enrolment
+from domain.attendance import attendance_status, lock_attendance_class, preserve_approved_leave, require_editable_class, require_session_enrolment
 from domain import timetable_access
 from domain.semesters import campus_date, course_semester, require_semester_date, within_semester
 from domain.checkin_challenge import consume_challenge, issue_challenge
@@ -729,11 +729,13 @@ def student_check_in(id: str, body: AttendanceSubmit, request: Request, db: Sess
         network_verified = True  # check disabled -> don't block
 
     # Recheck the authoritative window after inference/network work, which can take seconds.
-    db.refresh(session)
-    require_open_checkin(db, id)
+    if lock_attendance_class(db, id) is None:
+        raise HTTPException(404, "Session not found")
     # Serialise with face registration/reset: a scan validated before a reset
     # must not create attendance after that reset commits.
     db.query(Student).filter(Student.id == student.id).with_for_update().first()
+    require_open_checkin(db, id)
+    reject_existing_record(db.query(AttendanceRecord).filter_by(student_id=student.id, session_id=id).populate_existing().first())
     db.refresh(stored_emb)
     if (not stored_emb.is_active or stored_emb.updated_at != registered_face_updated_at
             or _cosine_distance(live_vec, _embedding_to_floats(stored_emb.embedding)) > _FACE_MATCH_THRESHOLD):
@@ -920,7 +922,9 @@ def update_lecturer_attendance(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_lecturer)
 ):
-    session = get_or_404(db, ClassSession, session_id, "Session")
+    session = lock_attendance_class(db, session_id)
+    if session is None:
+        raise HTTPException(404, "Session not found")
     require_course_access(db, current_user, session.course_id, "edit attendance")
     require_class_responsibility(db, current_user, session)
     require_editable_class(session)
@@ -937,7 +941,7 @@ def update_lecturer_attendance(
     record = db.query(AttendanceRecord).filter(
         AttendanceRecord.session_id == session_id,
         AttendanceRecord.student_id == student_id
-    ).first()
+    ).populate_existing().first()
     
     before = attendance_snapshot(record)
     preserve_approved_leave(record)

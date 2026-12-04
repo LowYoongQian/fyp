@@ -113,6 +113,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   List<Map<String, dynamic>> activeSessions = [];
   bool isLoadingSessions = false;
   bool _hasLoadedSessions = false;
+  bool _hasFreshSessions = false;
+
+  List<Map<String, dynamic>> get _checkInSessions =>
+      _hasFreshSessions ? activeSessions : const [];
   String? sessionsError;
   // The server could not be reached on the last try, so what is on screen is the saved copy (the banner says so).
   bool _sessionsFailed = false, _refreshFailed = false, _retryingNetwork = false;
@@ -234,13 +238,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     return classes;
   }
 
-  String getTodayCheckInTime() {
-    final todayLog = widget.attendanceHistory.firstWhere((log) {
+  String getTodayCheckInTime([Map<String, dynamic>? session]) {
+    final todayLog = session ?? widget.attendanceHistory.firstWhere((log) {
       final isVerified = log['status'].toString().toLowerCase() == 'verified';
       return attendanceOnDate(log, ApiConfig.now) && isVerified;
     }, orElse: () => <String, dynamic>{});
-    if (todayLog.isEmpty) return "-";
-    return attendanceTimeLabel(attendanceCampusTime(todayLog)!);
+    final time = attendanceCampusTime(todayLog);
+    return time == null ? '-' : attendanceTimeLabel(time);
   }
 
   // Parse a "HH:mm" (24h) timetable string into a DateTime anchored to today.
@@ -330,6 +334,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       activeSessions = [];
       _notifications = [];
       _hasLoadedSessions = false;
+      _hasFreshSessions = false;
       isLoadingSessions = false;
       sessionsError = null;
       _alertBaseline = true;   // another account: its existing notices are remembered, not popped up
@@ -436,9 +441,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
           'classGroup': item['class_group'] ?? 'All',
           'isOpen': item['is_open'] ?? true,
           'alreadyCheckedIn': item['already_checked_in'] ?? false,
-          // The exact class: its timetable meeting (null for a replacement) and what the student may do now
-          // ('eligible' | 'waiting' | 'checked_in'; null from an older server).
+          'marked_at': item['attendance_marked_at'],
           'meetingId': item['meeting_id'],
+          'role': item['role'],
           'checkinState': item['checkin_state'],
           'isReplacement': item['is_replacement'] ?? false,
           'scheduledStart': item['scheduled_start'],
@@ -449,10 +454,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
       if (current()) {
         final hasChanged = jsonEncode(activeSessions) != jsonEncode(loadedList);
-        if (hasChanged || !_hasLoadedSessions || sessionsError != null || _sessionsFailed) {
+        if (hasChanged || !_hasFreshSessions || sessionsError != null || _sessionsFailed) {
           setState(() {
             activeSessions = loadedList;
             _hasLoadedSessions = true;
+            _hasFreshSessions = true;
             sessionsError = null;
             _sessionsFailed = false;
           });
@@ -1077,6 +1083,68 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _scanForClass(Map<String, dynamic> session) async {
+    final id = session['sessionId'].toString();
+    if (!_checkInSessions.any((row) =>
+        row['sessionId'].toString() == id &&
+        liveCheckInState(row, ApiConfig.now) == ClassCheckInState.eligible)) {
+      await fetchActiveSessions();
+      if (mounted) {
+        showCheckInFailedDialog(context, message: 'No open session to check in to right now.');
+      }
+      return;
+    }
+
+    final details = checkInClassDetails(session);
+    final start = _formatDisplayTime(details['startTime']);
+    final end = _formatDisplayTime(details['endTime']);
+    final token = widget.authToken;
+    final apiBaseUrl = ApiConfig.getEffectiveUrl();
+    var scanFailed = false;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => FaceScannerScreen(
+          title: tr('{courseCode} Check-In', {'courseCode': session['courseCode']}),
+          sessionId: id,
+          authToken: token,
+          apiBaseUrl: apiBaseUrl,
+          onScanComplete: (imageBase64, livenessPassed, {challengeMs, challengeToken}) {
+            if (!mounted || widget.authToken != token || ApiConfig.getEffectiveUrl() != apiBaseUrl) return;
+            if (imageBase64 == null || imageBase64.isEmpty || !livenessPassed) {
+              scanFailed = true;
+              return;
+            }
+            widget.onCheckInComplete(
+              id,
+              session['courseCode'],
+              session['courseName'],
+              imageBase64,
+              livenessPassed,
+              challengeMs: challengeMs,
+              extraDetails: {
+                'challenge_token': challengeToken,
+                'retry': () => _scanForClass(session),
+                'timeSlot': '$start - $end',
+                'room': session['room'],
+                'classGroup': session['classGroup'],
+                'lecturerName': session['createdByName'] ?? session['lecturerName'],
+                'lecturerRole': session['createdRole'] ?? session['lecturerRole'] ?? session['role'],
+              },
+            );
+          },
+        ),
+      ),
+    );
+    if (scanFailed && mounted) {
+      showCheckInFailedDialog(
+        context,
+        message: 'Check-in cancelled: face scan or liveness was not completed.',
+        onRetry: () => _scanForClass(session),
+      );
+    }
+  }
+
   Widget _buildCheckInTab() {
     return BrandRefresh(
       onRefresh: () async {
@@ -1231,36 +1299,31 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
               final List<Widget> cards = [];
 
-              if (remainingClasses.isNotEmpty) {
-                final cls = remainingClasses.first;
+              final liveSessions = _checkInSessions;
+              final displayRows = liveSessions.isNotEmpty
+                  ? liveSessions.map((session) => (details: checkInClassDetails(session), session: session))
+                  : remainingClasses.take(1).map((slot) => (details: slot, session: null));
+              for (final row in displayRows) {
+                final cls = row.details;
+                final activeSess = row.session;
                 final courseCode = cls['courseCode'].toString();
                 final courseName = cls['courseName'].toString();
                 final classGroup = cls['classGroup'].toString();
-                final startTimeStr = cls['startTime'].toString();
-                final endTimeStr = cls['endTime'].toString();
-                final room = cls['room']?.toString() ?? '';
+                final startTimeStr = cls['startTime']?.toString() ?? '';
+                final endTimeStr = cls['endTime']?.toString() ?? '';
+                final room = cls['room']?.toString() ?? '-';
 
-                final startDt = _parseTodayTime(startTimeStr);
-                final endDt = _parseTodayTime(endTimeStr);
-
-                // This slot's own open class (by meeting), never another open class of the same course and group.
-                final activeSess = openClassForSlot(cls, activeSessions) ?? <String, dynamic>{};
-
-                final bool isSessionOpen =
-                    activeSess.isNotEmpty && activeSess['isOpen'] == true;
-                final dynamic sessionId = activeSess.isNotEmpty
-                    ? (activeSess['sessionId'] ?? activeSess['id'])
-                    : null;
-
-                final isThisSessionCheckedIn = activeSess.isNotEmpty
-                    ? activeSess['alreadyCheckedIn'] == true
-                    : widget.isCheckedInToday &&
-                    widget.attendanceHistory.any(
-                      (record) =>
-                          record['courseCode'] == courseCode &&
-                          attendanceOnDate(record, now) &&
-                          record['status'] == 'Verified',
-                    );
+                final startDt = activeSess == null
+                    ? _parseTodayTime(startTimeStr)
+                    : checkInCampusTime(activeSess['scheduledStart']);
+                final endDt = activeSess == null
+                    ? _parseTodayTime(endTimeStr)
+                    : checkInCampusTime(activeSess['scheduledEnd']);
+                final isSessionOpen = activeSess != null && activeSess['isOpen'] != false;
+                final rowState = activeSess == null
+                    ? ClassCheckInState.notOpen
+                    : liveCheckInState(activeSess, now);
+                final isThisSessionCheckedIn = rowState == ClassCheckInState.checkedIn;
 
                 bool classStarted = false;
                 bool classEnded = false;
@@ -1292,15 +1355,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                   }
                 }
 
-                final rowState = checkInState(
-                  activeSess.isEmpty ? null : activeSess,
-                  classEnded ? 'after' : classStarted ? 'active' : 'before',
-                );
-                final bool canCheckIn =
-                    isSessionOpen &&
-                    rowState == ClassCheckInState.eligible &&
-                    !classEnded &&
-                    !isThisSessionCheckedIn;
+                final canCheckIn = rowState == ClassCheckInState.eligible;
 
                 final Color themeColor =
                     isSessionOpen && classStarted && !classEnded
@@ -1332,7 +1387,11 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: Text(
-                                  tr(isThisSessionCheckedIn
+                                  tr(rowState == ClassCheckInState.markedAbsent
+                                      ? 'Marked absent'
+                                      : rowState == ClassCheckInState.recorded
+                                      ? 'Attendance recorded'
+                                      : isThisSessionCheckedIn
                                       ? "COMPLETED"
                                       : isSessionOpen
                                       ? (classStarted
@@ -1371,7 +1430,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                           ),
                           const SizedBox(height: 12),
                           Text(
-                            "$courseCode - $courseName",
+                            cls['isReplacement'] == true
+                                ? "${tr('Replacement class')} · $courseCode - $courseName"
+                                : "$courseCode - $courseName",
                             style: GoogleFonts.spaceGrotesk(
                               fontSize: 15,
                               fontWeight: FontWeight.bold,
@@ -1455,76 +1516,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                   ),
                                 )
                               : ElevatedButton.icon(
-                                  onPressed: !canCheckIn
-                                      ? null
-                                      : () {
-      // A local function, so a failed check-in can offer Try again with this same scan.
-      Future<void> openScan() async {
-        var scanFailed = false;
-
-                                          await Navigator.push(
-                                            context,
-                                            MaterialPageRoute(
-                                              builder: (context) => FaceScannerScreen(
-                                                title: tr('{courseCode} Check-In', {'courseCode': courseCode}),
-                                                sessionId: sessionId.toString(),
-                                                authToken: widget.authToken,
-                                                apiBaseUrl: ApiConfig.getEffectiveUrl(),
-                                                onScanComplete:
-                                                    (
-                                                      imageBase64,
-                                                      livenessPassed, {
-                                                      int? challengeMs,
-                                                      String? challengeToken,
-                                                    }) {
-                                                      if (imageBase64 == null ||
-                                                          imageBase64.isEmpty ||
-                                                          !livenessPassed) {
-                                                        scanFailed = true;
-                                                        return;
-                                                      }
-                                                      widget.onCheckInComplete(
-                                                        sessionId!,
-                                                        courseCode,
-                                                        courseName,
-                                                        imageBase64,
-                                                        livenessPassed,
-                                                        challengeMs:
-                                                            challengeMs,
-                                                        extraDetails: {
-                                                          'challenge_token': challengeToken,
-'retry': openScan,
-                                                          'timeSlot':
-                                                              "$startTimeStr - $endTimeStr",
-                                                          'room': room,
-                                                          'classGroup':
-                                                              classGroup,
-                                                          'lecturerName':
-                                                              activeSess['createdByName'] ??
-                                                              activeSess['lecturerName'] ??
-                                                              cls['lecturerName'],
-                                                          'lecturerRole':
-                                                              activeSess['createdRole'] ??
-                                                              activeSess['lecturerRole'] ??
-                                                              cls['lecturerRole'],
-                                                        },
-                                                      );
-                                                    },
-                                              ),
-                                            ),
-                                          );
-                                        
-        if (scanFailed && mounted) {
-          showCheckInFailedDialog(
-            context,
-            message: 'Check-in cancelled: face scan or liveness was not completed.',
-            onRetry: openScan,
-          );
-        }
-      }
-
-      openScan();
-},
+                                  onPressed: canCheckIn ? () => _scanForClass(activeSess!) : null,
                                   icon: Icon(
                                     isSessionOpen
                                         ? (classStarted
@@ -1536,13 +1528,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                                     size: 14,
                                   ),
                                   label: Text(
-                                    tr(isSessionOpen
-                                        ? (classStarted
-                                              ? (classEnded
-                                                    ? "Attendance Closed"
-                                                    : "Perform Face & WiFi Check-In")
-                                              : tr('Opens at {time}', {'time': _formatDisplayTime(startTimeStr)}))
-                                        : "Session Not Open"),
+                                    tr(switch (rowState) {
+                                      ClassCheckInState.markedAbsent => 'Contact your lecturer',
+                                      ClassCheckInState.recorded => 'Attendance recorded',
+                                      ClassCheckInState.eligible => 'Perform Face & WiFi Check-In',
+                                      ClassCheckInState.waiting => tr('Opens at {time}', {'time': _formatDisplayTime(startTimeStr)}),
+                                      ClassCheckInState.ended => 'Attendance Closed',
+                                      _ => 'Session Not Open',
+                                    }),
                                   ),
                                   style: ElevatedButton.styleFrom(
                                     backgroundColor: themeColor,
@@ -1752,20 +1745,22 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final remainingCount = todayClassCount - markedCount;
     final hasRemainingClasses = remainingCount > 0;
 
-    // Today's scheduled class window (drives the Live Attendance times + button gating).
-    final todaySession = getTodaySessionWindow();
-    final sessionStatus = windowStatus(todaySession);
+    final timetableSlot = getTodaySessionWindow();
+    final matchingOpenSession = primaryCheckInClass(timetableSlot, _checkInSessions, now);
+    final todaySession = matchingOpenSession == null
+        ? timetableSlot
+        : checkInClassDetails(matchingOpenSession);
+    final sessionStatus = matchingOpenSession == null
+        ? windowStatus(timetableSlot)
+        : liveCheckInWindow(matchingOpenSession, now);
     final sessionStartLabel = _formatDisplayTime(todaySession?['startTime']);
     final sessionEndLabel = _formatDisplayTime(todaySession?['endTime']);
-    // The exact class to check in to: today's timetable class matched by its meeting; with none open, a replacement class
-    // the server says is running now. Never "the first open class of the course" (a Tutorial and the Practical after it
-    // can both be open, the second one waiting for its start).
-    final slotClass = openClassForSlot(todaySession, activeSessions);
-    final matchingOpenSession = slotClass ?? runningUnscheduledClass(activeSessions);
-    final classState = checkInState(matchingOpenSession, slotClass == null && matchingOpenSession != null ? 'active' : sessionStatus);
+    final classState = matchingOpenSession == null
+        ? ClassCheckInState.notOpen
+        : liveCheckInState(matchingOpenSession, now);
     final hasCheckedInToday = classState == ClassCheckInState.checkedIn;
-    final todayCheckInTime = hasCheckedInToday ? getTodayCheckInTime() : "-";
-    // A previous class check-in must not block the next class today.
+    final markedAbsent = classState == ClassCheckInState.markedAbsent;
+    final attendanceRecorded = hasCheckedInToday || classState == ClassCheckInState.recorded;
     final canClockIn = classState == ClassCheckInState.eligible;
 
     final filteredLogs = widget.attendanceHistory.where((log) {
@@ -2038,6 +2033,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                         child: Text(
                           tr(classState == ClassCheckInState.checkedIn
                               ? 'Checked in'
+                              : markedAbsent
+                              ? 'Marked absent'
+                              : attendanceRecorded
+                              ? 'Attendance recorded'
                               : classState == ClassCheckInState.eligible
                               ? 'Check-in open'
                               : classState == ClassCheckInState.waiting
@@ -2134,8 +2133,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 14),
                     _LiveCountdown(
-                      startTime: todaySession['startTime']?.toString(),
-                      endTime: todaySession['endTime']?.toString(),
+                      start: matchingOpenSession == null
+                          ? _parseTodayTime(todaySession['startTime'])
+                          : checkInCampusTime(matchingOpenSession['scheduledStart']),
+                      end: matchingOpenSession == null
+                          ? _parseTodayTime(todaySession['endTime'])
+                          : checkInCampusTime(matchingOpenSession['scheduledEnd']),
                     ),
                     const SizedBox(height: 16),
                   ] else
@@ -2179,98 +2182,24 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                     const SizedBox(height: 16),
                   ],
 
-                  AttendanceGuidance(recorded: hasCheckedInToday, open: canClockIn, faceRegistered: widget.isFaceRegistered),
+                  if (markedAbsent)
+                    Text(tr('Staff have already marked you absent for this class. Contact your lecturer to correct it.'))
+                  else
+                    AttendanceGuidance(recorded: attendanceRecorded, open: canClockIn, faceRegistered: widget.isFaceRegistered),
                   const SizedBox(height: 16),
                   ElevatedButton.icon(
-                    onPressed: (!hasCheckedInToday && !canClockIn)
-                        ? null // disabled outside the class window / no class
-                        : () {
-      // A local function, so a failed check-in can offer Try again with this same scan.
-      Future<void> openScan() async {
-        var scanFailed = false;
-
-                            if (hasCheckedInToday) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    tr('You have already checked in today at {todayCheckInTime}!', {'todayCheckInTime': todayCheckInTime}),
-                                  ),
-                                  backgroundColor: const Color(0xFF10B981),
-                                ),
-                              );
-                              return;
-                            }
-
-                            await Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                builder: (context) => FaceScannerScreen(
-                                  title: tr('Daily Attendance Scan'),
-                                  sessionId: matchingOpenSession!['sessionId'].toString(),
-                                  authToken: widget.authToken,
-                                  apiBaseUrl: ApiConfig.getEffectiveUrl(),
-                                  onScanComplete:
-                                      (
-                                        imageBase64,
-                                        livenessPassed, {
-                                        int? challengeMs,
-                                        String? challengeToken,
-                                      }) {
-                                        if (imageBase64 == null ||
-                                            imageBase64.isEmpty ||
-                                            !livenessPassed) {
-                                          scanFailed = true;
-                                          return;
-                                        }
-                                        if (activeSessions.isEmpty) {
-                                          ScaffoldMessenger.of(
-                                            context,
-                                          ).showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                tr('No open session to check in to right now.'),
-                                              ),
-                                              backgroundColor: Color(
-                                                0xFFF59E0B,
-                                              ),
-                                            ),
-                                          );
-                                          return;
-                                        }
-                                        final session = matchingOpenSession;
-                                        widget.onCheckInComplete(
-                                          session['sessionId'],
-                                          session['courseCode'],
-                                          session['courseName'],
-                                          imageBase64,
-                                          livenessPassed,
-                                          challengeMs: challengeMs,
-                                          extraDetails: {
-                                            'challenge_token': challengeToken,
-                                            'retry': openScan,
-                                            if (identical(session, slotClass)) 'timeSlot': '$sessionStartLabel - $sessionEndLabel',
-                                            'room': session['room'],
-                                            'classGroup': session['classGroup'],
-                                            'lecturerName': session['createdByName'] ?? session['lecturerName'],
-                                            'lecturerRole': session['createdRole'] ?? session['lecturerRole'],
-                                          },
-                                        );
-                                      },
-                                ),
-                              ),
-                            );
-                          
-        if (scanFailed && mounted) {
-          showCheckInFailedDialog(
-            context,
-            message: 'Check-in cancelled: face scan or liveness was not completed.',
-            onRetry: openScan,
-          );
-        }
-      }
-
-      openScan();
-},
+                    onPressed: hasCheckedInToday
+                        ? () {
+                            final todayCheckInTime = getTodayCheckInTime(matchingOpenSession);
+                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                              content: Text(tr(todayCheckInTime == '-'
+                                  ? 'Attendance recorded'
+                                  : 'You have already checked in today at {todayCheckInTime}!',
+                                  {'todayCheckInTime': todayCheckInTime})),
+                              backgroundColor: const Color(0xFF10B981),
+                            ));
+                          }
+                        : canClockIn ? () => _scanForClass(matchingOpenSession!) : null,
                     icon: Icon(
                       hasCheckedInToday
                           ? Icons.check_circle
@@ -2280,11 +2209,12 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                       size: 14,
                     ),
                     label: Text(
-                      tr(hasCheckedInToday
-                          ? "Attendance recorded"
-                          : sessionStatus == 'active' &&
-                                matchingOpenSession != null
-                          ? "Check in"
+                      tr(markedAbsent
+                          ? 'Contact your lecturer'
+                          : attendanceRecorded
+                          ? 'Attendance recorded'
+                          : canClockIn
+                          ? 'Check in'
                           : sessionStatus == 'active' && isLoadingSessions
                           ? "Checking session..."
                           : sessionStatus == 'active'
@@ -2798,10 +2728,10 @@ class _CurrentTimeState extends State<_CurrentTime> {
 }
 
 class _LiveCountdown extends StatefulWidget {
-  final String? startTime;
-  final String? endTime;
+  final DateTime? start;
+  final DateTime? end;
 
-  const _LiveCountdown({required this.startTime, required this.endTime});
+  const _LiveCountdown({required this.start, required this.end});
 
   @override
   State<_LiveCountdown> createState() => _LiveCountdownState();
@@ -2824,17 +2754,6 @@ class _LiveCountdownState extends State<_LiveCountdown> {
     super.dispose();
   }
 
-  DateTime? _parse(String? value) {
-    if (value == null) return null;
-    final parts = value.split(':');
-    if (parts.length < 2) return null;
-    final hour = int.tryParse(parts[0]);
-    final minute = int.tryParse(parts[1]);
-    if (hour == null || minute == null) return null;
-    final now = ApiConfig.now;
-    return DateTime.utc(now.year, now.month, now.day, hour, minute);
-  }
-
   String _duration(Duration value) {
     final seconds = value.inSeconds.clamp(0, 86400);
     final hours = seconds ~/ 3600;
@@ -2847,8 +2766,8 @@ class _LiveCountdownState extends State<_LiveCountdown> {
 
   @override
   Widget build(BuildContext context) {
-    final start = _parse(widget.startTime);
-    final end = _parse(widget.endTime);
+    final start = widget.start;
+    final end = widget.end;
     final now = ApiConfig.now;
     final active =
         start != null &&

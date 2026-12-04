@@ -39,6 +39,12 @@ def preserve_approved_leave(record):
 from db.models import AttendanceRecord, ClassSession, Enrolment
 
 
+def lock_attendance_class(db, session_id):
+    """Lock the class before reading attendance, including when a student has no record yet."""
+    # FOR NO KEY UPDATE serializes writers while allowing foreign-key checks.
+    return db.query(ClassSession).filter_by(id=session_id).populate_existing().with_for_update(key_share=True).first()
+
+
 def require_no_attendance_history(db, enrol, course_code):
     completed = db.query(ClassSession.id).filter(
         ClassSession.course_id == enrol.course_id, ClassSession.status == "completed",

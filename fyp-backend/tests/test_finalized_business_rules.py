@@ -11,27 +11,43 @@ Run (repository root, synthetic QA stack started with `python qa/run.py start`; 
 """
 import os
 import re
+import struct
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, time, timedelta
+from queue import Queue
+from threading import Event
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 _url = urlsplit(os.environ.get('DATABASE_URL', ''))
-if not (_url.hostname == '127.0.0.1' and _url.port == 56422 and re.fullmatch(r'/qa_migration_[0-9a-f]{12}', _url.path)):
-    raise RuntimeError('Run only on a fresh synthetic qa_migration_* database (see the module docstring)')
+_standalone = _url.port == 55432 and _url.path == '/fyp_qa'
+if _url.hostname != '127.0.0.1' or not (
+    _standalone or (_url.port == 56422 and re.fullmatch(r'/qa_migration_[0-9a-f]{12}', _url.path))
+):
+    raise RuntimeError('Run only on a fresh synthetic database (see the module docstring)')
 
 import pytest  # noqa: E402
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, Request  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from db.database import SessionLocal  # noqa: E402
+from db.database import SessionLocal, get_db  # noqa: E402
 from db.models import (AcademicSemester, AttendanceRecord, AttendanceRequest, ClassMeeting, ClassSession, Course,  # noqa: E402
-                       CourseStaffAssignment, Enrolment, Lecturer, Programme, Student, TeachingRuleVersion, User,
+                       CourseStaffAssignment, Enrolment, FaceEmbedding, Lecturer, Programme, Student, TeachingRuleVersion, User,
                        UserNotification)
-from routers import admin_attendance, admin_reports, attendance_features, medical_leave, sessions  # noqa: E402
+from routers import admin_attendance, admin_reports, attendance_features, medical_leave, sessions, students  # noqa: E402
 from utils.timeutil import campus_now, local_offset, utcnow  # noqa: E402
 
 DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+
+
+@pytest.fixture(scope='session')
+def verify_standalone_database():
+    if _standalone:
+        with SessionLocal() as db:
+            marker = db.scalar(text("SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname=current_database()"))
+            assert marker == 'FYP R1-R4 DEVELOPER REGRESSION ONLY'
 
 
 def _user(db, role, marker, name):
@@ -42,7 +58,7 @@ def _user(db, role, marker, name):
 
 
 @pytest.fixture
-def world():
+def world(verify_standalone_database):
     marker = uuid4().hex[:7]
     with SessionLocal.begin() as db:
         programme = Programme(name=f'FBR {marker}', code=f'F{marker}')
@@ -98,7 +114,7 @@ def world():
 @pytest.fixture
 def client():
     app = FastAPI()
-    for module in (sessions, attendance_features, admin_attendance, admin_reports, medical_leave):
+    for module in (sessions, attendance_features, admin_attendance, admin_reports, medical_leave, students):
         app.include_router(module.router)
     with TestClient(app) as test_client:
         yield test_client
@@ -139,6 +155,107 @@ def record(session_id, student_id):
     with SessionLocal() as db:
         row = db.query(AttendanceRecord).filter_by(session_id=session_id, student_id=student_id).first()
         return row.status if row else None
+
+
+@pytest.mark.parametrize('writer', ['staff', 'admin', 'correction'])
+@pytest.mark.parametrize('first', ['leave', 'present'])
+@pytest.mark.parametrize('initial', ['absent', None])
+def test_r1_leave_and_present_serialize(world, client, writer, first, initial):
+    _race_leave_and_present(world, client, writer, first, initial, legacy=False)
+
+
+@pytest.mark.parametrize('first', ['leave', 'present'])
+def test_r1_legacy_leave_and_staff_edit_serialize(world, client, first):
+    _race_leave_and_present(world, client, 'staff', first, 'absent', legacy=True)
+
+
+def _race_leave_and_present(world, client, writer, first, initial, *, legacy):
+    """The first transaction wins according to ML-6 / AM-3, including the first attendance row."""
+    start = datetime.combine(world['today'], time(9)) - local_offset()
+    target = make_class(world, 'Practical', start=start)
+    other = make_class(world, 'Lecture', course=1, start=start)
+    student_id = world['students']['Ali'][1]
+    with SessionLocal.begin() as db:
+        if initial:
+            db.add(AttendanceRecord(session_id=target, student_id=student_id, status=initial))
+        leave = AttendanceRequest(student_id=student_id, request_type='leave', status='pending',
+                                  course_id=world['courses'][0] if legacy else None,
+                                  start_date=world['today'], end_date=world['today'], reason='Synthetic leave',
+                                  proof_path='synthetic.pdf')
+        db.add(leave)
+        if writer == 'correction':
+            correction = AttendanceRequest(student_id=student_id, course_id=world['courses'][0], session_id=target,
+                                           request_type='correction', status='pending', reason='Synthetic correction')
+            db.add(correction)
+        db.flush()
+        leave_id = leave.id
+        correction_id = correction.id if writer == 'correction' else None
+
+    admin = bearer(world['admin'])
+    staff = as_staff(world, 'Wong')
+    committed = Event()
+    ready = Event()
+    waiting_pid = Queue()
+
+    def controlled_db(request: Request):
+        with SessionLocal() as db:
+            db.execute(text("SET LOCAL statement_timeout = '12s'"))
+            if request.headers.get('x-race-order') == 'first':
+                commit = db.commit
+
+                def pause_commit():
+                    db.flush()
+                    ready.set()
+                    assert committed.wait(10), 'Timed out waiting to release the first commit'
+                    db.commit = commit
+                    commit()
+
+                db.commit = pause_commit
+            else:
+                waiting_pid.put(db.scalar(text('SELECT pg_backend_pid()')))
+            yield db
+
+    def send(action, order):
+        if action == 'leave':
+            return client.put(f'/admin/reports/mc/{leave_id}', json={'source': 'request', 'status': 'Approved'},
+                              headers={**admin, 'x-race-order': order})
+        if writer == 'correction':
+            return client.patch(f'/lecturers/me/attendance-requests/{correction_id}', json={'status': 'approved'},
+                                headers={**staff, 'x-race-order': order})
+        if writer == 'admin':
+            return client.put(f'/admin/attendance/{target}/{student_id}',
+                              params={'programme_id': world['programme'], 'course_id': world['courses'][0]},
+                              json={'status': 'present'}, headers={**admin, 'x-race-order': order})
+        return client.put(f'/sessions/attendance/{target}/{student_id}', json={'status': 'present'},
+                          headers={**staff, 'x-race-order': order})
+
+    client.app.dependency_overrides[get_db] = controlled_db
+    second = 'present' if first == 'leave' else 'leave'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            winner = pool.submit(send, first, 'first')
+            assert ready.wait(8), winner.result().text
+            contender = pool.submit(send, second, 'second')
+            pid = waiting_pid.get(timeout=5)
+            with SessionLocal() as observer:
+                deadline = monotonic() + 5
+                while not observer.scalar(text('SELECT pg_blocking_pids(:pid)'), {'pid': pid}):
+                    assert monotonic() < deadline, 'Second writer never blocked on the first transaction'
+                    sleep(0.01)
+        finally:
+            committed.set()
+        first_response, second_response = winner.result(), contender.result()
+
+    assert first_response.status_code == 200, first_response.text
+    expected = 'leave' if first == 'leave' else 'present'
+    assert record(target, student_id) == expected
+    assert second_response.status_code == (409 if first == 'leave' else 200), second_response.text
+    assert record(other, student_id) == (None if legacy else 'leave')
+    with SessionLocal() as db:
+        assert db.query(AttendanceRecord).filter_by(session_id=target, student_id=student_id).count() == 1
+        assert db.get(AttendanceRequest, leave_id).status == 'approved'
+        if correction_id:
+            assert db.get(AttendanceRequest, correction_id).status == ('pending' if first == 'leave' else 'approved')
 
 
 # ---------------------------------------------------------------- B1: class management (CM) and direct edits (AM)
@@ -702,13 +819,19 @@ def test_n1_class_changes_notify_its_students_admins_and_its_own_lecturer_only(w
 
 # ---------------------------------------------------------------- B6: check-in after a staff Absent (AM-4)
 
-def test_am4_check_in_after_staff_absent_explains_and_keeps_the_record(world, client):
+def test_am4_check_in_after_staff_absent_explains_and_keeps_the_record(world, client, monkeypatch):
     """AM-4: student check-in never overwrites a staff Absent; the reply says why, without the phrases the installed app
     reads as 'Already Checked In' or as a face problem (fyp_flutter/lib/services/student_errors.dart)."""
     lecture = make_class(world, 'Lecture', 'open', start=utcnow() - timedelta(minutes=10))
     bea_user, bea = world['students']['Bea']
     assert client.put(f'/sessions/attendance/{lecture}/{bea}', json={'status': 'absent'}, headers=as_staff(world, 'Lee')).status_code == 200
     student = bearer(bea_user)
+    monkeypatch.setattr(students, 'sync_class_sessions', lambda: None)
+    active = client.get('/students/me/active-sessions', headers=student)
+    assert active.status_code == 200, active.text
+    selected = next(row for row in active.json() if row['id'] == lecture)
+    assert selected['checkin_state'] == 'marked_absent'
+    assert selected['already_checked_in'] is True  # older clients still use this as a duplicate guard
     challenge = client.post(f'/sessions/{lecture}/checkin-challenge', headers=student)
     attend = client.post(f'/sessions/{lecture}/attend', headers=student,
                          json={'wifi_ssid': 'x', 'image_base64': 'x', 'challenge_token': 'x' * 40})
@@ -718,3 +841,68 @@ def test_am4_check_in_after_staff_absent_explains_and_keeps_the_record(world, cl
         assert not any(phrase in detail.lower() for phrase in ('already registered', 'already checked in', 'liveness', 'blink',
                                                                'nod', 'suspicious', 'not registered', 'register face'))
     assert record(lecture, bea) == 'absent'
+
+
+@pytest.mark.parametrize('protected_status', ['leave', 'mc_approved'])
+def test_r1_legacy_mc_review_cannot_overwrite_approved_leave(world, client, protected_status):
+    lesson = make_class(world, 'Practical')
+    with SessionLocal.begin() as db:
+        row = AttendanceRecord(session_id=lesson, student_id=world['students']['Ali'][1], status=protected_status)
+        db.add(row)
+        db.flush()
+        record_id = row.id
+    response = client.put(f'/admin/reports/mc/{record_id}', json={'source': 'attendance', 'status': 'Rejected'},
+                          headers=bearer(world['admin']))
+    assert response.status_code == 409, response.text
+    assert record(lesson, world['students']['Ali'][1]) == protected_status
+
+
+def test_r3_replacement_check_in_uses_exact_class_and_preserves_verification(world, client, monkeypatch):
+    now = datetime.combine(world['today'], time(13)) - local_offset()
+    monkeypatch.setattr(students, 'sync_class_sessions', lambda: None)
+    monkeypatch.setattr(students, 'utcnow', lambda: now)
+    monkeypatch.setattr(sessions, 'utcnow', lambda: now)
+    cancelled = make_class(world, 'Practical', 'cancelled', start=now - timedelta(days=1))
+    weekly = make_class(world, 'Practical', 'open', start=now + timedelta(minutes=30))
+    user_id, student_id = world['students']['Ali']
+    embedding = struct.pack('512f', *([1.0] * 512))
+    with SessionLocal.begin() as db:
+        replacement = ClassSession(course_id=world['courses'][0], class_group='G2', room='Replacement lab',
+                                   replacement_for_session_id=cancelled, status='open', is_open=True,
+                                   opened_at=now - timedelta(minutes=30), scheduled_start=now - timedelta(minutes=15),
+                                   scheduled_end=now + timedelta(minutes=45))
+        db.add_all([replacement, FaceEmbedding(student_id=student_id, embedding=embedding, is_active=True)])
+        db.flush()
+        replacement_id = replacement.id
+    headers = bearer(user_id)
+    active = client.get('/students/me/active-sessions', headers=headers)
+    assert active.status_code == 200, active.text
+    rows = {row['id']: row for row in active.json()}
+    assert rows[weekly]['checkin_state'] == 'waiting'
+    assert rows[replacement_id]['checkin_state'] == 'eligible'
+    assert rows[replacement_id]['room'] == 'Replacement lab'
+    assert rows[replacement_id]['is_replacement'] is True
+    assert client.post(f'/sessions/{weekly}/checkin-challenge', headers=headers).status_code == 403
+
+    def attend():
+        challenge = client.post(f'/sessions/{replacement_id}/checkin-challenge', headers=headers)
+        assert challenge.status_code == 200, challenge.text
+        return client.post(f'/sessions/{replacement_id}/attend', headers=headers,
+                           json={'wifi_ssid': 'Synthetic', 'image_base64': 'synthetic',
+                                 'challenge_token': challenge.json()['challenge_token']})
+
+    monkeypatch.setattr(sessions, 'extract_live_embedding', lambda _: struct.pack('512f', *([-1.0] * 512)))
+    monkeypatch.setattr(sessions, 'verify_network', lambda **_: (True, 'Synthetic campus network'))
+    wrong_face = attend()
+    assert wrong_face.status_code == 403 and 'identity could not be verified' in wrong_face.json()['detail']
+    monkeypatch.setattr(sessions, 'extract_live_embedding', lambda _: embedding)
+    monkeypatch.setattr(sessions, 'verify_network', lambda **_: (False, 'Synthetic off-campus network'))
+    wrong_network = attend()
+    assert wrong_network.status_code == 403 and 'off-campus' in wrong_network.json()['detail']
+    assert record(replacement_id, student_id) is None
+    monkeypatch.setattr(sessions, 'verify_network', lambda **_: (True, 'Synthetic campus network'))
+    success = attend()
+    assert success.status_code == 200, success.text
+    assert record(replacement_id, student_id) == 'present'
+    assert record(weekly, student_id) is None
+    assert client.post(f'/sessions/{replacement_id}/checkin-challenge', headers=headers).status_code == 400

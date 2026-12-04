@@ -64,14 +64,29 @@ void main({bool native = false}) {
         expect(dashboard.getMarkedCountForDate(today),1,reason:'Approved MC is attendance credit, not a check-in; display strings are not dates');
         expect(dashboard.getMarkedCountForDate(today.subtract(const Duration(days:1))),1);
         expect(dashboard.getTodayCheckInTime(),'3:30 PM');
-        expect(find.text(tr('COMPLETED')),findsOneWidget,reason:'Only today present may show the completed session badge, in every language');
+        expect(find.text(tr('COMPLETED')), native ? findsNothing : findsOneWidget,
+            reason:'A completed badge requires a Present record for that exact active session');
+        if (!native) {
+          final absent = tester.widget<ElevatedButton>(find.widgetWithText(ElevatedButton, tr('Contact your lecturer')));
+          expect(absent.onPressed, isNull);
+        }
         ApiConfig.serverOffset=DateTime.utc(clock.year,clock.month,clock.day,9).difference(DateTime.now().toUtc());
         expect(dashboard.windowStatus({'startTime':'15:00','endTime':'17:00'}),'after',reason:'Confirmed requirement: check-in closes at 5pm, including the exact end boundary');
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump(const Duration(seconds:11));
       }
       if(native) {await exercise();} else {
-        await http.runWithClient(exercise,()=>MockClient((r) async=>http.Response(jsonEncode([]),200)));
+        final start = campusMark.subtract(ApiConfig.campusTimezoneOffset).toIso8601String();
+        final end = campusMark.add(const Duration(hours: 2)).subtract(ApiConfig.campusTimezoneOffset).toIso8601String();
+        await http.runWithClient(exercise,()=>MockClient((r) async {
+          if (r.url.path != '/students/me/active-sessions') return http.Response('[]', 200);
+          return http.Response(jsonEncode([
+            for (final entry in {'PRESENT': 'checked_in', 'MC': 'recorded', 'ABSENT': 'marked_absent'}.entries)
+              {'id': entry.key, 'course_code': entry.key, 'class_group': 'G1',
+                'scheduled_start': start, 'scheduled_end': end, 'attendance_marked_at': start,
+                'checkin_state': entry.value, 'already_checked_in': true},
+          ]), 200);
+        }));
       }
       ApiConfig.serverOffset=Duration.zero;
       AppLanguage.code='en';

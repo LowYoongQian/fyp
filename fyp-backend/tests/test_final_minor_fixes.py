@@ -21,7 +21,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from test_finalized_business_rules import (  # noqa: F401  (fixtures and helpers)
-    _user, admin_decide, as_staff, at, bearer, client, correction, leave, make_class, record, review, week, world)
+    _user, admin_decide, as_staff, at, bearer, client, correction, leave, make_class, record, review,
+    verify_standalone_database, week, world)
 from db.database import SessionLocal
 from db.models import AttendanceRequest, ClassMeeting, ClassSession, User
 from routers import admin_attendance, admin_reports, attendance_features, auth, lecturers, medical_leave, sessions

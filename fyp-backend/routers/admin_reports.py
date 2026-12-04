@@ -30,6 +30,7 @@ from db.models import (
     User,
     UserNotification,
 )
+from domain.attendance import lock_attendance_class, preserve_approved_leave
 from domain.audit import log_admin_action
 from domain.record_pages import RecordFilters, status_counts
 from domain.medical_leave import review_attendance_request
@@ -430,9 +431,13 @@ def update_mc_status(
         return {"message": f"MC status updated to {body.status}"}
     if body.source != "attendance":
         raise HTTPException(400, "Invalid MC source")
+    session_id = db.query(AttendanceRecord.session_id).filter_by(id=str(record_id)).scalar()
+    if session_id is None or lock_attendance_class(db, session_id) is None:
+        raise HTTPException(404, 'Attendance record not found')
     rec = db.query(AttendanceRecord).filter_by(id=str(record_id)).populate_existing().with_for_update().first()
     if not rec:
         raise HTTPException(404, 'Attendance record not found')
+    preserve_approved_leave(rec)
     previous_status = rec.status
     if body.reviewer_note.strip():
         rec.flag_reason = body.reviewer_note.strip()

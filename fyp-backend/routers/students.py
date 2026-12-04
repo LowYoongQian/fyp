@@ -11,7 +11,7 @@ from db.database import get_db
 from utils.timeutil import iso_utc, utcnow
 from db.models import (
     User, Student, FaceEmbedding, Enrolment, Course,
-    ClassSession, AttendanceRecord, CourseStaffAssignment,
+    ClassMeeting, ClassSession, AttendanceRecord, CourseStaffAssignment,
 )
 from utils.security import require_student
 from utils.db_helpers import require_own_profile
@@ -218,9 +218,10 @@ def get_my_courses(semester_id: Optional[UUID] = Query(None), db: Session = Depe
 def _open_sessions(db: Session, student: Student) -> list:
     """Open classes this student is enrolled for (course and group), still inside their window and their semester."""
     rows = (
-        db.query(ClassSession, Course, Enrolment.class_group)
+        db.query(ClassSession, Course, ClassMeeting.role)
         .join(Enrolment, Enrolment.course_id == ClassSession.course_id)
         .join(Course, Course.id == ClassSession.course_id)
+        .outerjoin(ClassMeeting, ClassMeeting.id == ClassSession.meeting_id)
         .filter(
             Enrolment.student_id == student.id,
             ClassSession.is_open == True,
@@ -245,24 +246,32 @@ def _open_sessions(db: Session, student: Student) -> list:
         except (ValueError, TypeError, KeyError, AttributeError):
             states[s.id] = "open"   # an invalid time is refused at check-in (require_open_checkin) with its own message
     rows = sorted(
-        ((s, c, cg) for s, c, cg in rows
+        ((s, c, role) for s, c, role in rows
          if states[s.id] != "ended" and within_semester(c.semester if c.semester_id else None, campus_date(now_utc))),
         key=lambda row: (states[row[0].id] != "open", row[0].scheduled_start or row[0].opened_at or now_utc, str(row[0].id)),
     )
 
-    # Which of these sessions the student has already checked into.
+    # Any existing row still blocks the legacy check-in flow. Current clients can distinguish absence.
     session_ids = [s.id for s, _, _ in rows]
-    checked_in = set()
+    recorded = {}
     if session_ids:
         recs = (
-            db.query(AttendanceRecord.session_id)
+            db.query(AttendanceRecord.session_id, AttendanceRecord.status, AttendanceRecord.marked_at)
             .filter(
                 AttendanceRecord.student_id == student.id,
                 AttendanceRecord.session_id.in_(session_ids),
             )
             .all()
         )
-        checked_in = {r[0] for r in recs}
+        recorded = {session_id: (status, marked_at) for session_id, status, marked_at in recs}
+
+    def checkin_state(session_id):
+        if session_id in recorded:
+            status, _ = recorded[session_id]
+            if status == "absent":
+                return "marked_absent"
+            return "checked_in" if status == "present" else "recorded"
+        return "eligible" if states[session_id] == "open" else "waiting"
 
     return [
         {
@@ -277,13 +286,13 @@ def _open_sessions(db: Session, student: Student) -> list:
             "room": s.room,
             "is_replacement": s.replacement_for_session_id is not None,
             "is_open": s.is_open,
-            "already_checked_in": s.id in checked_in,
-            # The exact class: its timetable meeting (None for a replacement), and what the student may do with it now:
-            # "checked_in", "eligible" (check in now) or "waiting" (opened early; check-in starts at scheduled_start).
+            "already_checked_in": s.id in recorded,
+            "attendance_marked_at": iso_utc(recorded[s.id][1]) if s.id in recorded else None,
             "meeting_id": s.meeting_id,
-            "checkin_state": "checked_in" if s.id in checked_in else ("eligible" if states[s.id] == "open" else "waiting"),
+            "role": role,
+            "checkin_state": checkin_state(s.id),
         }
-        for s, c, _ in rows
+        for s, c, role in rows
     ]
 
 
