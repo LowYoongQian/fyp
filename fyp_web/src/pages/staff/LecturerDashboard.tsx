@@ -704,7 +704,7 @@ export const LecturerDashboard: React.FC<LecturerDashboardProps> = ({ onNavigate
               {summaryLoading
                 ? <span className="block h-7 w-10 rounded-md shimmer-placeholder" />
                 : <span className="text-2xl font-display font-extrabold text-slate-800">{dashboardSummary?.roster_classes ?? '—'}</span>}
-              <p className="text-[9px] text-slate-400 font-semibold mt-1">Lecture & Tutorial Groups</p>
+              <p className="text-[9px] text-slate-400 font-semibold mt-1">Assigned Classes</p>
             </div>
           </div>
         </div>

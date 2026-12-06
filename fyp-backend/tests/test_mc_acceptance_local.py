@@ -60,12 +60,14 @@ def server():
 def scenario(server):
     from db.database import SessionLocal
     from db.models import (
+        AcademicSemester,
         AttendanceRecord,
         AttendanceRequest,
         Base,
         ClassSession,
         Course,
         Enrolment,
+        Programme,
         Student,
         User,
     )
@@ -93,7 +95,15 @@ def scenario(server):
             name=f"MC Test {suffix}",
             student_code=f"ST{int(suffix, 16) % 10000000:07d}",
         )
-        course = Course(course_code=f"MC{suffix}", course_name="MC Acceptance Course")
+        # V2 fixture: a class exists only for a course of a running semester (DB-6).
+        programme = Programme(name=f"MC {suffix}", code=f"MCP{suffix}")
+        db.add(programme)
+        db.flush()
+        term = AcademicSemester(operational=True, programme_id=programme.id, name=f"MC term {suffix}",
+                                start_date=date.today() - timedelta(days=60), end_date=date.today() + timedelta(days=60))
+        db.add(term)
+        db.flush()
+        course = Course(course_code=f"MC{suffix}", course_name="MC Acceptance Course", programme_id=programme.id, semester_id=term.id)
         db.add_all([student, course])
         db.flush()
         enrolment = Enrolment(

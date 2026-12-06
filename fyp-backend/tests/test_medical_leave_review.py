@@ -9,12 +9,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 from db.models import (
+    AcademicSemester,
     AttendanceRecord,
     AttendanceRequest,
     Base,
     ClassSession,
     Course,
     Enrolment,
+    Programme,
     Student,
     User,
 )
@@ -56,7 +58,14 @@ def db():
 def seed(db):
     student = Student(name="Student", student_code="ST0000001")
     admin = User(email="admin@test.example", password_hash="unused", role="admin")
-    course = Course(course_code="MC101", course_name="Course")
+    # V2 fixture: classes exist only for a course of a running semester (DB-6), so the course belongs to one.
+    programme = Programme(name="MC Programme", code="MCP")
+    db.add(programme)
+    db.flush()
+    term = AcademicSemester(operational=True, programme_id=programme.id, name="MC term", start_date=date(2026, 1, 1), end_date=date(2027, 12, 31))
+    db.add(term)
+    db.flush()
+    course = Course(course_code="MC101", course_name="Course", programme_id=programme.id, semester_id=term.id)
     db.add_all([student, admin, course])
     db.flush()
     db.add(Enrolment(student_id=student.id, course_id=course.id, class_group="G1"))

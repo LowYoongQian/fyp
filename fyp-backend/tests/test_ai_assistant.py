@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from db.models import (AcademicSemester, AIChatMessage, AIChatSession, AttendanceRecord, ClassMeeting, ClassSession, Course,
-                       Enrolment, Lecturer, Programme, RiskScore, Student, TeachingRuleVersion, User)
+                       CourseStaffAssignment, Enrolment, Lecturer, Programme, RiskScore, Student, TeachingRuleVersion, User)
 from domain import ai_limits
 from domain.account_security import new_session
 from domain.ai_provider import Completion, OpenRouterPlanner, PlannerError
@@ -79,8 +79,8 @@ def world(pg):
     db = pg[0]
     today = campus_now().date()
     programme = Programme(code="AIQA", name="AI QA"); db.add(programme); db.flush()
-    term = AcademicSemester(programme_id=programme.id, name="AI Term", start_date=today - timedelta(days=30), end_date=today + timedelta(days=60))
-    old = AcademicSemester(programme_id=programme.id, name="Old Term", start_date=today - timedelta(days=200), end_date=today - timedelta(days=100))
+    term = AcademicSemester(operational=True, programme_id=programme.id, name="AI Term", start_date=today - timedelta(days=30), end_date=today + timedelta(days=60))
+    old = AcademicSemester(operational=True, programme_id=programme.id, name="Old Term", start_date=today - timedelta(days=200), end_date=today - timedelta(days=100))
     db.add_all([term, old]); db.flush()
     cs101 = Course(course_code="CS101", course_name="Data Structures", semester_id=term.id)
     cs102 = Course(course_code="CS102", course_name="Operating Systems", semester_id=term.id)
@@ -207,6 +207,73 @@ def test_tutor_session_lists_hide_other_groups_but_show_whole_course_sessions(pg
     assert "G2" not in rows(recent, "group") and "G4" not in rows(recent, "group")
     assert {"All", "G1", "G3"} >= set(rows(recent, "group"))
     assert "G2" in rows(ask(pg, "L", "Show my timetable for CS101"), "group")
+
+
+def test_fcl04_personal_timetable_uses_class_responsibility(pg, world, llm_mock):
+    """Personal schedules follow the assigned meeting, while named schedules keep D6 read access."""
+    from domain.risk_access import responsible_for_class
+
+    db = pg[0]
+    course_id = world["cs101"].id
+    meetings = {m.role: m for m in db.query(ClassMeeting).filter_by(course_id=course_id)}
+    practical_teacher = _staff(pg, "P", "Practical P", "T900104")
+    meetings["Practical"].lecturer_id = practical_teacher.id
+    world["cs101"].lecturer_id = world["L"].id
+    world["cs102"].lecturer_id = world["O"].id
+    db.add_all([CourseStaffAssignment(course_id=course_id, lecturer_id=world["T"].id, role="Tutor"),
+                CourseStaffAssignment(course_id=course_id, lecturer_id=practical_teacher.id, role="Practical")])
+    sessions = world["sessions"]
+    for key, role in [("s1", "Lecture"), ("s2", "Tutor"), ("s4", "Practical"), ("s5", "Tutor")]:
+        sessions[key].meeting_id = meetings[role].id
+        sessions[key].room = key
+
+    start = _at(-1)
+    # Ten readable lectures precede the tutor's only upcoming class.
+    lecture_rooms = [f"Lecture {i}" for i in range(10)]
+    db.add_all(ClassSession(course_id=course_id, meeting_id=meetings["Lecture"].id, class_group="All",
+                            room=room, status="scheduled", is_open=False,
+                            scheduled_start=start + timedelta(minutes=i), scheduled_end=start + timedelta(hours=1, minutes=i))
+               for i, room in enumerate(lecture_rooms))
+    replacement = ClassSession(course_id=course_id, replacement_for_session_id=sessions["s5"].id, class_group="G1",
+                               room="Tutor replacement", status="scheduled", is_open=False,
+                               scheduled_start=start + timedelta(hours=2), scheduled_end=start + timedelta(hours=3))
+    practical = ClassSession(course_id=course_id, meeting_id=meetings["Practical"].id, class_group="G3",
+                             room="Practical", status="scheduled", is_open=False,
+                             scheduled_start=start + timedelta(hours=3), scheduled_end=start + timedelta(hours=4))
+    db.add_all([replacement, practical])
+    db.commit()
+
+    assert responsible_for_class(db, world["T"].id, replacement)
+    assert not responsible_for_class(db, world["L"].id, replacement)
+    assert not responsible_for_class(db, practical_teacher.id, replacement)
+    assert rows(ask(pg, "L", "Show my timetable"), "room") == lecture_rooms
+    assert rows(ask(pg, "T", "What is my next class?"), "room") == ["Tutor replacement"]
+    assert rows(ask(pg, "P", "Show my timetable"), "room") == ["Practical"]
+    for role, expected in [("L", ["s1"]), ("T", ["s2", "s5"]), ("P", ["s4"])]:
+        assert rows(ask(pg, role, "Show my past classes"), "room") == expected
+    empty = ask(pg, "O", "Show my past classes")
+    assert empty["table"] is None and "No finished classes" in empty["answer"]
+
+    question = "Show the class schedule for CS101 tomorrow"
+    assert rows(ask(pg, "T", question), "room") == lecture_rooms + ["Tutor replacement"]
+    assert rows(ask(pg, "P", question), "room") == lecture_rooms + ["Practical"]
+    assert set(rows(ask(pg, "L", question), "group")) == {"All", "G1", "G2", "G3"}
+    for question in ("Show the class schedule for CS101 G1 tomorrow", "Show the class schedule for G1 tomorrow"):
+        assert rows(ask(pg, "L", question), "room") == lecture_rooms + ["Tutor replacement"]
+
+    for role, question, refusal in [
+        ("T", "Show the class schedule for CS102", "could not find that course"),
+        ("T", "Show the class schedule for CS101 G2", "could not find group G2"),
+        ("L", "Show the class schedule for OLD101", "could not find that course"),
+    ]:
+        response = ask(pg, role, question)
+        assert response["table"] is None and refusal in response["answer"]
+    assert llm_mock.calls == []
+
+    # The existing plan has no separate ownership flag for a question that also names a course.
+    llm_mock.script.append({"intent": "class_schedule", "when": "upcoming", "course": "CS101"})
+    assert "All" in rows(ask(pg, "T", "Show my next CS101 class"), "group")
+    assert len(llm_mock.calls) == 1
 
 
 def test_latest_class_register_is_picked_after_the_scope_filter(pg, world):

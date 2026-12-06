@@ -102,6 +102,8 @@ const Map<String, String> esPhrases = {
   'Cancel Class': 'Cancelar clase',
   'Cancel class': 'Cancelar clase',
   'Cancelled': 'Cancelada',
+  'Replacement class': 'Clase de reemplazo',
+  'Timetable changes could not be loaded.': 'No se pudieron cargar los cambios del horario.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'Aún no se puede abrir el acceso. La sesión se abre 1 hora antes de la clase ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'No se puede contactar con el servidor. Comprueba que el backend está en marcha y que la dirección de la API es correcta.',
   'Cannot reach the server. Make sure the backend is running.': 'No se puede contactar con el servidor. Comprueba que el backend está en marcha.',

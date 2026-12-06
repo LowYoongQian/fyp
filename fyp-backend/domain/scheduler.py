@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
-from db.models import AcademicSemester, ClassMeeting, Course, CourseStaffAssignment, Enrolment, TeachingRuleVersion
+from db.models import AcademicSemester, ClassMeeting, Course, TeachingRuleVersion
 from utils.timeutil import campus_now, local_offset
 
 # ---------------------------------------------------------------------------
@@ -14,10 +14,8 @@ from utils.timeutil import campus_now, local_offset
 # rest of the app already expects: { meeting_key: {day,start,end,room} }.
 # All ~20 call sites are unchanged.
 #
-# The deterministic slot generator (fixed seed 42) is kept as
-# generate_clashfree_slots() — used ONLY to seed the table initially and to pick
-# a clash-free slot for a newly created course/assignment. It never runs on a
-# normal read anymore.
+# Classes are created only by the admin's teaching allocation (PUT /admin/semesters/{id}/teaching), which places each new
+# class with pick_slot_for_new(). Nothing generates or reconciles meetings in bulk.
 # ---------------------------------------------------------------------------
 
 DAYS  = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]
@@ -58,7 +56,10 @@ def meeting_key_for(role: str, course_id, assignment_id, class_group=None) -> st
 def calculate_schedule(db: Session, *, course_id=None, for_session_creation=False, on_date=None,
                        meetings=None, versions=None) -> dict:
     """Return { meeting_key: {day,start,end,room,role,course_id,assignment_id,class_group} }
-    read from class_meetings.
+    read from class_meetings, for classes of operational semesters only (semester_running).
+
+    This single read feeds scheduled-row creation, missed-class recovery, reminders, manual open, check-in windows and the
+    staff/student timetables, so none of them sees a class of a semester that is not running.
 
     The key is DERIVED from the row's foreign keys, not read from the stored
     meeting_key column. The UUID migration left the seeded rows with pre-migration
@@ -70,7 +71,7 @@ def calculate_schedule(db: Session, *, course_id=None, for_session_creation=Fals
     The identifying fields ride along in each value so callers that need every group
     of one assignment can filter on them instead of parsing the key back apart.
     """
-    rows = db.query(ClassMeeting).options(joinedload(ClassMeeting.course))
+    rows = db.query(ClassMeeting).options(joinedload(ClassMeeting.course).joinedload(Course.semester))
     if course_id is not None:
         rows = rows.filter(ClassMeeting.course_id == course_id)
     if for_session_creation:
@@ -82,6 +83,8 @@ def calculate_schedule(db: Session, *, course_id=None, for_session_creation=Fals
     day = on_date or campus_now().date()
     result = {}
     for r in meetings:
+        if not semester_running(r.course):
+            continue   # D-1 gate: a class runs only in a semester frozen operational
         version = active_slot(r, versions, day)
         if version is None:
             continue
@@ -96,6 +99,12 @@ def calculate_schedule(db: Session, *, course_id=None, for_session_creation=Fals
                          "end_date": r.course.semester.end_date} if r.course and r.course.semester_id else None,
         }
     return result
+
+
+def semester_running(course) -> bool:
+    """Whether this course's classes may run: it belongs to a semester whose readiness was frozen TRUE at its start (D-1).
+    A course without a semester, an upcoming semester (NULL) and a semester frozen not ready (FALSE) never run."""
+    return bool(course is not None and course.semester_id and course.semester is not None and course.semester.operational is True)
 
 
 def schedule_versions(db, meetings):
@@ -240,106 +249,6 @@ def _all_slots():
     ]
 
 
-def groups_for_course(db: Session, course_id) -> list:
-    """The class groups actually enrolled on a course, sorted.
-
-    Enrolments are the only place the group dimension lives — staff assignments have
-    no group column — so this is what decides how many tutorial meetings a course needs.
-    """
-    rows = db.query(Enrolment.class_group).filter(
-        Enrolment.course_id == course_id
-    ).distinct().all()
-    return sorted({g for (g,) in rows if g})
-
-
-def add_missing_meetings(db: Session, course_id, assignments, groups) -> list:
-    """Give each Tutor/Practical assignment the meeting it lacks for each of these groups, and return the rows added.
-
-    Additive only: a meeting that already exists, including one an admin moved, is left exactly as it is, so running this twice
-    adds nothing. Raises ValueError when no clash-free slot is left; the caller owns the rollback."""
-    have = {(assignment_id, group) for assignment_id, group in db.query(ClassMeeting.assignment_id, ClassMeeting.class_group).filter(
-        ClassMeeting.course_id == course_id, ClassMeeting.assignment_id.isnot(None))}
-    added = []
-    for assignment in assignments:
-        if assignment.role not in ("Tutor", "Practical"):
-            continue
-        for group in groups:
-            if (assignment.id, group) in have:
-                continue
-            row = ClassMeeting(
-                meeting_key=meeting_key_for(assignment.role, course_id, assignment.id, group), course_id=course_id,
-                assignment_id=assignment.id, role=assignment.role, class_group=group, lecturer_id=assignment.lecturer_id,
-                **pick_slot_for_new(db, course_id, assignment.lecturer_id, assignment.role))
-            db.add(row)
-            db.flush()   # so the next meeting's slot sees this one as taken
-            added.append(row)
-    return added
-
-
-def _desired_meetings(db: Session):
-    """The meetings that SHOULD exist, derived from courses + staff assignments.
-    Ordered by id for stability — must match the old algorithm's ordering so the
-    seed reproduces the exact same allocation as the pre-migration schedule.
-
-    A lecture is one meeting for the whole course. A tutorial or practical is one
-    meeting PER enrolled group: those groups meet at different times, and a single
-    row cannot express two schedules."""
-    meetings = []
-    for c in db.query(Course).order_by(Course.id).all():
-        meetings.append({
-            "meeting_key": meeting_key_for("Lecture", c.id, None), "course_id": c.id,
-            "assignment_id": None, "role": "Lecture", "lecturer_id": c.lecturer_id,
-            "class_group": None,
-        })
-    for a in db.query(CourseStaffAssignment).order_by(CourseStaffAssignment.id).all():
-        if a.role in ("Tutor", "Practical"):
-            for group in groups_for_course(db, a.course_id):
-                meetings.append({
-                    "meeting_key": meeting_key_for(a.role, a.course_id, a.id, group),
-                    "course_id": a.course_id, "assignment_id": a.id, "role": a.role,
-                    "lecturer_id": a.lecturer_id, "class_group": group,
-                })
-    return meetings
-
-
-def _greedy_allocate(meetings, occupied_rooms, occupied_lecturers, occupied_courses, slots):
-    """Assign each meeting the first slot that clashes with nothing. Mutates the
-    occupied sets. Returns {meeting_key: slot}. Raises ValueError if full."""
-    allocated = {}
-    for m in meetings:
-        lecturer_id, course_id = m["lecturer_id"], m["course_id"]
-        placed = False
-        for slot in slots:
-            day, time, room = slot["day"], (slot["start"], slot["end"]), slot["room"]
-            if (day, time, room) in occupied_rooms:                       continue
-            if lecturer_id and (day, time, lecturer_id) in occupied_lecturers: continue
-            if (day, time, course_id) in occupied_courses:                continue
-            allocated[m["meeting_key"]] = slot
-            occupied_rooms.add((day, time, room))
-            if lecturer_id:
-                occupied_lecturers.add((day, time, lecturer_id))
-            occupied_courses.add((day, time, course_id))
-            placed = True
-            break
-        if not placed:
-            raise ValueError(
-                f"Academic schedule slots are fully booked. No clash-free slot "
-                f"available for {m['role']} (course {course_id})."
-            )
-    return allocated
-
-
-def generate_clashfree_slots(db: Session) -> list:
-    """Deterministically assign a clash-free slot to EVERY desired meeting
-    (seed 42). Returns a list of dicts ready to insert as ClassMeeting rows.
-    Used only for initial seeding — reproduces the legacy schedule exactly."""
-    meetings = _desired_meetings(db)
-    slots = _all_slots()
-    random.Random(42).shuffle(slots)
-    allocated = _greedy_allocate(meetings, set(), set(), set(), slots)
-    return [{**m, **allocated[m["meeting_key"]]} for m in meetings]
-
-
 def conflicting_meetings(db, course):
     """Only semesters sharing calendar dates can compete for a weekly slot."""
     query = db.query(ClassMeeting).join(Course).outerjoin(AcademicSemester, Course.semester_id == AcademicSemester.id)
@@ -351,34 +260,71 @@ def conflicting_meetings(db, course):
                         or_(ClassMeeting.retire_on.is_(None), ClassMeeting.retire_on > campus_now().date()))
 
 
-def lecturer_slot_conflict(db, meeting, lecturer_id):
-    start, end = _hhmm_to_min(meeting.start), _hhmm_to_min(meeting.end)
-    same_day = conflicting_meetings(db, meeting.course).filter(
-        ClassMeeting.id != meeting.id, ClassMeeting.day == meeting.day,
-        ClassMeeting.lecturer_id == lecturer_id,
-    )
-    return next((slot for slot in same_day if start < _hhmm_to_min(slot.end)
-                 and _hhmm_to_min(slot.start) < end), None)
+def group_conflict(course, role, class_group, other) -> bool:
+    """Whether `other` (a class_meetings row) shares students with a class of `course`/`role`/`class_group`: both in the same
+    semester (or the same course) and either side is a Lecture, which every group attends, or both are the same group."""
+    same = other.course_id == course.id or (course.semester_id is not None and other.course is not None
+                                            and other.course.semester_id == course.semester_id)
+    return same and (role == "Lecture" or other.role == "Lecture" or other.class_group == class_group)
 
 
-def pick_slot_for_new(db: Session, course_id: str, lecturer_id, role: str) -> dict:
-    """Pick one clash-free slot for a single new meeting, against the slots
-    already taken by existing class_meetings rows. Raises ValueError if full."""
-    occupied_rooms, occupied_lecturers, occupied_courses = set(), set(), set()
-    for r in conflicting_meetings(db, db.get(Course, course_id)).all():
+def clashes(db, course, role, class_group, day, start, end, room, lecturer_id, meeting_id=None) -> list:
+    """Every clash of one class placed at (day, start-end, room) with `lecturer_id`, as [(kind, message, other meeting id)],
+    kind in room | teacher | group.
+
+    The one clash rule (AC-08), used by auto-placement, manual timetable edits, teacher changes, semester date changes and
+    readiness. Compared against the stored slot of every class whose semester shares dates with this one (conflicting_meetings):
+    started semesters are locked, so their stored slot is the slot in force. Touching intervals do not clash."""
+    found = []
+    lo, hi = _hhmm_to_min(start), _hhmm_to_min(end)
+    others = conflicting_meetings(db, course).filter(ClassMeeting.day == day)
+    if meeting_id is not None:
+        others = others.filter(ClassMeeting.id != meeting_id)
+    for other in others.all():
+        if not (lo < _hhmm_to_min(other.end) and _hhmm_to_min(other.start) < hi):
+            continue
+        when = f"{day} {other.start}-{other.end}"
+        what = f"{other.course.course_code if other.course else ''} {other.role}{' ' + other.class_group if other.class_group else ''}".strip()
+        if other.room == room:
+            found.append(("room", f"Room {room} is already booked on {when} ({what}).", other.id))
+        if lecturer_id and other.lecturer_id == lecturer_id:
+            found.append(("teacher", f"This teacher already teaches {what} on {when}.", other.id))
+        if group_conflict(course, role, class_group, other):
+            found.append(("group", f"{class_group or 'All groups'} already {'have' if not class_group else 'has'} {what} on {when}.", other.id))
+    return found
+
+
+def meeting_clashes(db, meeting, lecturer_id=None, kinds=("room", "teacher", "group")) -> list:
+    """clashes() for a stored class at its stored slot, optionally with another teacher."""
+    teacher = meeting.lecturer_id if lecturer_id is None else lecturer_id
+    return [c for c in clashes(db, meeting.course, meeting.role, meeting.class_group, meeting.day, meeting.start, meeting.end,
+                               meeting.room, teacher, meeting.id) if c[0] in kinds]
+
+
+def pick_slot_for_new(db: Session, course_id: str, lecturer_id, role: str, class_group=None) -> dict:
+    """Pick one clash-free grid slot for a single new class: free room, free teacher, and none of the same students busy
+    (group_conflict). Deterministic (seed 42). Raises ValueError if full."""
+    course = db.get(Course, course_id)
+    busy = set()
+    for r in conflicting_meetings(db, course).all():
         # A manually edited lesson need not use a default grid interval.
         # Reserve each candidate interval it overlaps; touching remains allowed.
+        students = group_conflict(course, role, class_group, r)
         for t in TIMES:
             if _hhmm_to_min(r.start) >= _hhmm_to_min(t[1]) or _hhmm_to_min(t[0]) >= _hhmm_to_min(r.end):
                 continue
-            occupied_rooms.add((r.day, t, r.room))
+            busy.add((r.day, t, "room", r.room))
             if r.lecturer_id:
-                occupied_lecturers.add((r.day, t, r.lecturer_id))
-            occupied_courses.add((r.day, t, r.course_id))
+                busy.add((r.day, t, "teacher", r.lecturer_id))
+            if students:
+                busy.add((r.day, t, "group", None))
     slots = _all_slots()
     random.Random(42).shuffle(slots)
-    allocated = _greedy_allocate(
-        [{"meeting_key": "new", "course_id": course_id, "lecturer_id": lecturer_id, "role": role}],
-        occupied_rooms, occupied_lecturers, occupied_courses, slots,
-    )
-    return allocated["new"]
+    for slot in slots:
+        at = (slot["day"], (slot["start"], slot["end"]))
+        if ((*at, "room", slot["room"]) in busy or (*at, "group", None) in busy
+                or (lecturer_id and (*at, "teacher", lecturer_id) in busy)):
+            continue
+        return slot
+    raise ValueError(f"Academic schedule slots are fully booked. No clash-free slot available for {role}"
+                     f"{' ' + class_group if class_group else ''} ({course.course_code if course else course_id}).")

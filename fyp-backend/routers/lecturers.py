@@ -478,9 +478,11 @@ def get_lecturer_dashboard_summary(
     lecturer = require_own_profile(db, Lecturer, current_user.id, "Lecturer")
     course_ids = timetable_access.teaching_course_ids(db, lecturer.id)
 
+    # Unique students in this lecturer's read scope (CM-7 Option A), the same scope Analytics and At-Risk use.
     total_enrolled = (
-        db.query(func.count(func.distinct(Enrolment.student_id)))
+        scoped_enrolments(db, current_user)
         .filter(Enrolment.course_id.in_(course_ids))
+        .with_entities(func.count(func.distinct(Enrolment.student_id)))
         .scalar()
         or 0
     )

@@ -63,6 +63,7 @@ class MainScreen extends StatefulWidget {
   final Future<void> Function()? onAnnouncementsRefresh;
   final Future<List<Map<String, dynamic>>> Function() onTimetableRefresh;
   final Future<List<Map<String, dynamic>>> Function(DateTime)? onTimetableWeek;
+  final Future<List<Map<String, dynamic>>> Function(DateTime)? onTimetableWeekChanges;
   final Function(
     dynamic,
     String,
@@ -96,6 +97,7 @@ class MainScreen extends StatefulWidget {
     this.onAnnouncementsRefresh,
     required this.onTimetableRefresh,
     this.onTimetableWeek,
+    this.onTimetableWeekChanges,
     required this.onCheckInComplete,
     required this.onRegisterFace,
     this.onFaceStatusRefresh,
@@ -567,6 +569,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         InkWell(
+          key: const ValueKey('student-full-timetable'),
           onTap: () {
             Navigator.push(
               context,
@@ -575,6 +578,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
                   schedule: widget.studentSchedule,
                   onRefresh: widget.onTimetableRefresh,
                   onWeek: widget.onTimetableWeek,
+                  onWeekChanges: widget.onTimetableWeekChanges,
                 ),
               ),
             );

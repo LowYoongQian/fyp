@@ -190,28 +190,35 @@ export type CourseRecord = { id: string; course_code: string; course_name: strin
 export type AssignmentRecord = { id: string; lecturer_id: string; lecturer_name: string; staff_id: string; course_id: string; course_code: string; course_name: string; roles: { id: string; role: string }[];
   /** When the assignment applies: its course's semester and whether it is running (null when the course has no semester yet). */
   semester?: { name: string; status: string; start_date: string; end_date: string } | null };
-/** What removing teaching roles would change, read before anything is deleted. */
-export type RoleImpact = { roles: string[]; slots_removed: { role: string; class_group: string | null; day: string; start: string; end: string; room: string }[];
-  lectures_left_without_lecturer: number; completed_classes_kept: number; attendance_records_kept: number; classes_in_progress: number; blocked: boolean };
 export type StudentRecord = { id: string; name: string; student_code: string; programme_id: string | null; programme_code: string | null; programme_name: string | null;
   enrolments: { id: string; course_id: string; course_code: string; course_name: string; class_group: string; semester_name: string | null; status: 'active' | 'upcoming' | 'ended' | 'undated' }[] };
-export type AllocationCheck = { groups: { group: string; count: number; full: boolean }[]; semester: AcademicSemester | null; programme_group?: string | null };
-/** Programme groups across semesters (GROUP-ROLLOVER-01). */
+/** Academic Model V2: a semester's groups. Membership drives every enrolment of the semester; it changes only while upcoming. */
 export type GroupPerson = { student_id: string; student_code: string; name: string };
+/** Carry forward (read-only): continuing members into their source group; new students are never placed automatically. */
 export type GroupPreview = {
-  source: AcademicSemester; target: AcademicSemester; blocking: string[]; capacity: number; note: string;
-  groups: { group: string; already: number; returning: number; new: number; total: number }[];
-  proposals: (GroupPerson & { class_group: string; reason: 'returning' | 'new' })[];
-  already_placed: (GroupPerson & { class_group: string })[]; review: (GroupPerson & { reason: string })[];
+  source: AcademicSemester; target: AcademicSemester; blocking: string[]; capacity: number;
+  groups: { group: string; exists: boolean; already: number; continuing: number; total: number }[];
+  proposals: (GroupPerson & { class_group: string })[]; review: (GroupPerson & { reason: string })[];
+  groups_to_create: string[]; fingerprint: string | null;
 };
-export type GroupSaveResult = { saved: number; already: number; skipped: (Partial<GroupPerson> & { reason: string })[] };
+export type GroupSaveResult = { saved: number; groups_created: string[] };
 export type GroupRoster = {
-  semester: AcademicSemester; capacity: number; read_only: boolean; unplaced: GroupPerson[];
-  groups: { group: string; count: number; members: (GroupPerson & { recorded: boolean })[] }[]; review: (GroupPerson & { groups: string[] })[];
+  semester: AcademicSemester; capacity: number; read_only: boolean;
+  groups: { group: string; count: number; members: GroupPerson[] }[];
+  /** The programme's students without a group here, and students without any programme (placing one gives them this programme). */
+  unplaced: (GroupPerson & { has_programme: boolean })[];
 };
-export type GroupChange = {
-  scope: 'programme' | 'course'; student: GroupPerson; from: string | null; to: string; saved: boolean;
-  courses_moving?: string[]; courses_unchanged?: string[]; course_code?: string; programme_group?: string | null;
+export type GroupChange = { student: GroupPerson; from: string | null; to: string; saved: boolean };
+export type SetupRole = 'Lecture' | 'Tutor' | 'Practical';
+export type SetupClass = { meeting_id: string; course_id: string; role: SetupRole; class_group: string | null; lecturer_id: string | null; lecturer_name: string | null;
+  day: string; start: string; end: string; room: string };
+export type SetupIssue = { code: string; message: string };
+export type SetupBadge = { state: 'ready' | 'incomplete' | 'running' | 'not_running'; to_finish: number | null };
+/** One read of a semester's setup: courses with their classes, groups with counts, and readiness (R1-R8 must pass; I1/I2 inform). */
+export type SemesterSetup = AcademicSemester & {
+  read_only: boolean; groups: { group: string; count: number }[];
+  courses: { id: string; course_code: string; course_name: string; classes: SetupClass[] }[];
+  readiness: { ready: boolean; issues: SetupIssue[]; info: SetupIssue[] }; setup: SetupBadge;
 };
 export type LookupPage<T> = { items: T[]; has_more: boolean };
 export type LookupStudent = { id: string; name: string; student_code: string; email: string; programme_id: string | null; programme_code: string | null; current_enrolled: boolean };
@@ -232,22 +239,15 @@ export interface AcademicSemester {
   start_date: string;
   end_date: string;
   status: 'upcoming' | 'active' | 'ended';
+  semester_type?: 'long' | 'short' | null;
+  /** Frozen on the start date: true = running, false = not running (setup was incomplete), null = not started yet. */
+  operational?: boolean | null;
   course_ids?: string[];
+  /** Admin semester list only: the card badge. */
+  setup?: SetupBadge;
 }
-/** Read-only plan for carrying a semester's courses into a later one. `ready` is false while the system has no safe way to apply it. */
-export type RolloverCourse = {
-  course_id: string; course_code: string; course_name: string;
-  lecturer: { name: string; active: boolean } | null; staff: { name: string; role: string; active: boolean }[];
-  groups: { group: string; students: number }[]; students: number; unassigned_students: number; students_eligible: number; students_without_active_account: number;
-  would_copy: { staff: number; groups: number }; issues: string[]; status: 'clear' | 'needs_attention';
-};
-export type RolloverPreview = {
-  source: AcademicSemester & { programme: { code: string; name: string } | null }; target: AcademicSemester & { programme: { code: string; name: string } | null };
-  ready: boolean; limitation: string; blocking: string[]; warnings: string[]; retained: string[]; never_copied: string[]; fingerprint: string;
-  totals: { source_courses: number; selected: number; needing_attention: number; students: number };
-  courses: RolloverCourse[]; not_included: { course_id: string; course_code: string | null; reason: string }[];
-};
-export type SemesterWrite = Pick<AcademicSemester, 'programme_id' | 'name' | 'start_date' | 'end_date'> & { course_ids: string[] };
+/** The end date is never sent: the server derives it from the start date and the semester type. */
+export type SemesterWrite = Pick<AcademicSemester, 'programme_id' | 'name' | 'start_date'> & { semester_type: 'long' | 'short'; course_ids: string[] };
 /** One row of the semester list: authorised metadata from the semester records, with whether its timetable may be opened and why not. */
 export type TimetableSemester = AcademicSemester & {
   state: 'current' | 'upcoming' | 'ended';
@@ -256,6 +256,8 @@ export type TimetableSemester = AcademicSemester & {
   can_view: boolean; block_reason: string | null;
   /** The server's clock (UTC), so the page does not trust a wrong device clock. */
   server_time?: string;
+  /** Academic Model V2: the admin may open an upcoming semester to edit its timetable (the server's open_state allows it). */
+  editable?: boolean;
   /** Admin only: the chosen course this row and its counts are for. */
   course_id?: string; course_code?: string; course_name?: string;
 };
@@ -264,6 +266,21 @@ export type TimetableFilter = { programmeId: string; courseId: string };
 /** An admin's timetable choice: a programme, optionally narrowed to one of its courses (no course = every course in the programme). */
 export type TimetableScope = { programmeId: string; courseId?: string };
 export type AcademicCalendar = { server_time: string; timezone: string; courses: { course_id: string; course_code: string; semester: AcademicSemester | null; programme?: { code: string; name: string } | null }[] };
+
+export interface TimetableWeekChange {
+  session_id: string;
+  meeting_id: string | null;
+  course_id: string;
+  course_code: string;
+  course_name: string;
+  role: string | null;
+  class_group: string;
+  room: string | null;
+  status: string;
+  start: string;
+  end: string;
+  replaces_session_id: string | null;
+}
 
 export interface CourseStaffAssignment {
   id: number | string;
@@ -800,6 +817,8 @@ export const apiService = {
   /** One semester at a time, never cached: the server refuses anything but the caller's own current semester, and an old answer must not outlive that. */
   getLecturerTimetable: async (semesterId: string, signal?: AbortSignal, onDate?: string): Promise<Course[]> =>
     (await api.get('/lecturers/me/timetable', { params: { semester_id: semesterId, on_date: onDate }, signal })).data,
+  getTimetableWeekChanges: async (semesterId: string, weekStart: string, signal: AbortSignal): Promise<TimetableWeekChange[]> =>
+    (await api.get('/timetable/week-changes', { params: { semester_id: semesterId, week_start: weekStart }, signal, timeout: 10000 })).data,
   // Students and staff send no filter; an admin must (the server refuses an admin read without them, and anyone else's forged one).
   getTimetableSemesters: async (filter?: TimetableScope, signal?: AbortSignal): Promise<TimetableSemester[]> =>
     (await api.get('/timetable/semesters', { params: filter && { programme_id: filter.programmeId, course_id: filter.courseId }, signal, timeout: 10000 })).data,
@@ -874,22 +893,20 @@ export const apiService = {
   // One page of an Academic Manager tab's record list, searched and paged on the server (ACADEMIC-UX-12). Never cached.
   adminRecords: async <T,>(kind: RecordKind, params: { search?: string; page: number; per_page: number }, signal?: AbortSignal): Promise<RecordPage<T>> =>
     (await api.get(`/admin/records/${kind}`, { params, signal, timeout: 15000 })).data,
-  // The picked course's groups with seat counts.
-  adminAllocationCheck: async (courseId: string, signal?: AbortSignal, studentId?: string): Promise<AllocationCheck> =>
-    (await api.get('/admin/lookup/allocation', { params: { course_id: courseId, student_id: studentId }, signal, timeout: 15000 })).data,
   adminPreviewGroups: async (body: { source_semester_id: string; target_semester_id: string }, signal?: AbortSignal): Promise<GroupPreview> =>
     (await api.post('/admin/semesters/group-preview', body, { signal })).data,
-  adminSaveGroups: async (semesterId: string, rows: { student_id: string; class_group: string }[]): Promise<GroupSaveResult> => {
-    const response = await api.post(`/admin/semesters/${semesterId}/groups`, { rows });
+  /** Carry-forward confirm: all or nothing, refused (409) if anything changed since the preview (its fingerprint). */
+  adminSaveGroups: async (semesterId: string, body: { source_semester_id: string; fingerprint: string; rows: { student_id: string; class_group: string }[] }): Promise<GroupSaveResult> => {
+    const response = await api.post(`/admin/semesters/${semesterId}/groups`, body);
     clearApiCache();
     return response.data;
   },
   adminGroupRoster: async (semesterId: string, signal?: AbortSignal): Promise<GroupRoster> =>
     (await api.get(`/admin/semesters/${semesterId}/groups`, { signal })).data,
-  /** Programme scope. dry_run answers what would change and saves nothing. */
-  adminPlaceInGroup: async (semesterId: string, studentId: string, classGroup: string, dryRun = false): Promise<GroupChange> => {
-    const response = await api.put(`/admin/semesters/${semesterId}/groups/${studentId}`, { class_group: classGroup, dry_run: dryRun });
-    if (!dryRun) clearApiCache();
+  /** Add or move a student: the membership and every enrolment of the semester change together. */
+  adminPlaceInGroup: async (semesterId: string, studentId: string, classGroup: string): Promise<GroupChange> => {
+    const response = await api.put(`/admin/semesters/${semesterId}/groups/${studentId}`, { class_group: classGroup });
+    clearApiCache();
     return response.data;
   },
   adminRemoveFromGroup: async (semesterId: string, studentId: string): Promise<{ removed: boolean; class_group: string }> => {
@@ -897,10 +914,22 @@ export const apiService = {
     clearApiCache();
     return response.data;
   },
-  /** Course scope: one enrolment to another group of that course. */
-  moveCourseGroup: async (enrolmentId: string, classGroup: string, dryRun = false): Promise<GroupChange> => {
-    const response = await api.put(`/enrolments/${enrolmentId}/group`, { class_group: classGroup, dry_run: dryRun });
-    if (!dryRun) clearApiCache();
+  adminAddClassGroup: async (semesterId: string): Promise<{ class_group: string }> => {
+    const response = await api.post(`/admin/semesters/${semesterId}/class-groups`);
+    clearApiCache();
+    return response.data;
+  },
+  adminDeleteClassGroup: async (semesterId: string, classGroup: string): Promise<{ deleted: boolean; class_group: string }> => {
+    const response = await api.delete(`/admin/semesters/${semesterId}/class-groups/${classGroup}`);
+    clearApiCache();
+    return response.data;
+  },
+  adminSemesterSetup: async (semesterId: string, signal?: AbortSignal): Promise<SemesterSetup> =>
+    (await api.get(`/admin/semesters/${semesterId}/setup`, { signal })).data,
+  /** One teaching cell: a teacher (a new class is auto-placed in a clash-free slot) or null (the class is not offered). */
+  adminSetTeaching: async (semesterId: string, cell: { course_id: string; role: SetupRole; class_group: string | null; lecturer_id: string | null }): Promise<{ class: SetupClass | null; changed: boolean }> => {
+    const response = await api.put(`/admin/semesters/${semesterId}/teaching`, cell);
+    clearApiCache();
     return response.data;
   },
 
@@ -978,11 +1007,9 @@ export const apiService = {
   // Programmes CRUD
   getAcademicCalendar: async (): Promise<AcademicCalendar> => (await api.get('/academic-calendar', { timeout: 10000 })).data,
   adminGetSemesters: async (): Promise<AcademicSemester[]> => (await api.get('/admin/semesters')).data,
-  adminPreviewRollover: async (body: { source_semester_id: string; target_semester_id: string; course_ids?: string[] }, signal?: AbortSignal): Promise<RolloverPreview> =>
-    (await api.post('/admin/semesters/rollover-preview', body, { signal })).data,
-  adminSaveSemester: async (body: SemesterWrite | (Omit<SemesterWrite, 'end_date'> & { semester_type: 'long' | 'short' }), id?: string): Promise<AcademicSemester> =>
+  adminSaveSemester: async (body: SemesterWrite, id?: string): Promise<AcademicSemester> =>
     (await (id ? api.put(`/admin/semesters/${id}`, body) : api.post('/admin/semesters', body))).data,
-  adminDeleteSemester: async (id: string): Promise<{ message: string; detached_courses: number }> =>
+  adminDeleteSemester: async (id: string): Promise<{ message: string }> =>
     (await api.delete(`/admin/semesters/${id}`)).data,
   adminGetProgrammes: async (): Promise<Programme[]> => {
     return cachedGet('/admin/programmes');
@@ -1036,55 +1063,20 @@ export const apiService = {
     clearApiCache();
     return response.data;
   },
-  adminCreateAssignments: async (assignment: { course_id: string; lecturer_id: string; roles: string[] }): Promise<CourseStaffAssignment[]> => {
-    const response = await api.post('/admin/assignments/batch', assignment);
-    clearApiCache();   // the assignment list (cached) now has this role
-    return response.data;
-  },
-  adminAssignmentImpact: async (courseId: string, lecturerId: string, roles: string[]): Promise<RoleImpact> => {
-    const params = new URLSearchParams({ course_id: courseId, lecturer_id: lecturerId });
-    roles.forEach(role => params.append('roles', role));
-    return (await api.get(`/admin/assignments/impact?${params.toString()}`)).data;
-  },
-  /** Exactly these roles for one staff member in one course, saved together (any conflict changes nothing). [] removes the assignment. */
-  adminSetAssignmentRoles: async (body: { course_id: string; lecturer_id: string; roles: string[] }): Promise<CourseStaffAssignment[]> => {
-    const response = await api.put('/admin/assignments/roles', body);
-    clearApiCache();
-    return response.data;
-  },
-  adminDeleteAssignment: async (assignmentId: number | string): Promise<any> => {
-    const response = await api.delete(`/admin/assignments/${assignmentId}`);
-    clearApiCache();
-    return response.data;
-  },
-
   // Student Programme Assignment
   adminAssignStudentProgramme: async (studentId: number | string, programmeId: number | string | null): Promise<any> => {
     const response = await api.put(`/admin/students/${studentId}/programme`, { programme_id: programmeId });
     return response.data;
   },
 
-  // Programme and first course saved together by the server in one transaction. Repeating the same call is safe (it answers "already saved").
-  adminSaveStudentAllocation: async (allocation: { student_id: number | string; programme_id: number | string; course_id: number | string; semester?: string; class_group?: string }): Promise<{ message: string; programme_changed: boolean; enrolled: boolean }> => {
-    try {
-      return (await api.post('/admin/student-allocations', allocation)).data;
-    } catch (error: any) {
-      // No answer or a server failure: the save may still have been committed, so cached lists must not be reused.
-      if (!error.response || error.response.status >= 500) clearApiCache();
-      throw error;
-    }
-  },
-
   // Student Enrolments CRUD
   adminGetEnrolments: async (): Promise<Enrolment[]> => {
     return cachedGet('/admin/enrolments');
   },
+  /** @deprecated POST /admin/enrolments was removed by Academic Model V2 (enrolment follows group membership). Only the
+   *  unrouted legacy pages/admin/AdminPanel.tsx still references this, so it is kept for the type check; it answers 404/405. */
   adminCreateEnrolment: async (enrolment: { student_id: number | string; course_id: number | string; semester?: string; class_group?: string }): Promise<any> => {
     const response = await api.post('/admin/enrolments', enrolment);
-    return response.data;
-  },
-  adminDeleteEnrolment: async (enrolmentId: number | string): Promise<any> => {
-    const response = await api.delete(`/admin/enrolments/${enrolmentId}`);
     return response.data;
   },
 

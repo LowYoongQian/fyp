@@ -7,19 +7,21 @@ students outside the audience must not see the notice in their list or notificat
 
 Cast (on top of test_finalized_business_rules' world; synthetic qa_migration_* database only):
   Course 0 groups: Bea G1, Ali G2, Cai G3.  Course 1: Ali G2.
-  Lee  "Lecturer":  Lecture (course 0 and 1) + Tutorial G3 + Practical G1 (course 0)       -> owner's Example A
-  Bo   "Tutor":     Tutorial G3 + Practical G1 (course 0), no Lecture; Tutorial G2 (course 1) -> Example B, two courses
-  Cy   "Practical": Tutorial G2 + Practical G2 (course 0)                                    -> Example C (same group)
-  Tan  "Tutor":     Tutorial G1.   Wong "Practical": Practical G2.
+  Academic Model V2 allows one class per course, type and group (one teacher each), so the cast shares no class:
+  Lee  "Lecturer":  Lecture (course 0 and 1) + Practical G2 (course 1, overlapping its Lecture)  -> owner's Example A
+  Bo   "Tutor":     Tutorial G3 + Practical G1 (course 0), no Lecture; Tutorial G2 (course 1)    -> Example B, two courses
+  Cy   "Practical": Tutorial G2 + Practical G2 (course 0)                                       -> Example C (same group)
+  Tan  "Tutor":     Tutorial G1.   Wong "Practical": Practical G3.
   Owen "Lecturer":  owns both courses, no class meeting (no teaching assignment).
 """
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from test_finalized_business_rules import bearer, verify_standalone_database, world  # noqa: F401  (fixtures)
 from db.database import SessionLocal
@@ -50,6 +52,13 @@ def _meeting(db, w, course, who, role, group):
     db.query(TeachingRuleVersion).filter_by(meeting_id=meeting.id).update({'effective_date': w['today']})
 
 
+def _unused_code(db, column, prefix, digits):
+    """FAF-02: the first code no row uses yet, checked in the same transaction (a bare random draw could collide with the
+    codes the shared `world` fixture draws)."""
+    taken = set(db.scalars(select(column).where(column.like(prefix + '%'))))
+    return next(code for code in (f'{prefix}{n:0{digits}d}' for n in range(1, 10 ** digits)) if code not in taken)
+
+
 @pytest.fixture
 def cast(world):
     w = world
@@ -58,7 +67,7 @@ def cast(world):
             account = User(email=f'cns-{name.lower()}-{uuid4().hex[:7]}@test.invalid', password_hash='unused', role='lecturer', status='Active')
             db.add(account)
             db.flush()
-            teacher = Lecturer(user_id=account.id, name=f'CNS {name}', staff_id=f'T{uuid4().int % 1000000:06d}', role=designation)
+            teacher = Lecturer(user_id=account.id, name=f'CNS {name}', staff_id=_unused_code(db, Lecturer.staff_id, 'T', 6), role=designation)
             db.add(teacher)
             db.flush()
             w['staff'][name] = (account.id, teacher.id)
@@ -67,14 +76,16 @@ def cast(world):
         account = User(email=f'cns-cai-{uuid4().hex[:7]}@test.invalid', password_hash='unused', role='student', status='Active')
         db.add(account)
         db.flush()
-        cai = Student(user_id=account.id, name='CNS Cai', student_code=f'ST{uuid4().int % 10000000:07d}')
+        cai = Student(user_id=account.id, name='CNS Cai', student_code=_unused_code(db, Student.student_code, 'ST', 7))
         db.add(cai)
         db.flush()
         w['students']['Cai'] = (account.id, cai.id)
         db.add(Enrolment(course_id=w['courses'][0], student_id=cai.id, class_group='G3'))
-        for course, who, role, group in ((0, 'Lee', 'Tutor', 'G3'), (0, 'Lee', 'Practical', 'G1'),
+        # The world's Practical G2 (Wong) becomes Cy's: one class per course, type and group (DB-3).
+        db.query(ClassMeeting).filter_by(course_id=w['courses'][0], role='Practical', class_group='G2').delete()
+        for course, who, role, group in ((1, 'Lee', 'Practical', 'G2'),
                                          (0, 'Bo', 'Tutor', 'G3'), (0, 'Bo', 'Practical', 'G1'), (1, 'Bo', 'Tutor', 'G2'),
-                                         (0, 'Cy', 'Tutor', 'G2'), (0, 'Cy', 'Practical', 'G2')):
+                                         (0, 'Cy', 'Tutor', 'G2'), (0, 'Cy', 'Practical', 'G2'), (0, 'Wong', 'Practical', 'G3')):
             _meeting(db, w, course, who, role, group)
     return w
 
@@ -116,7 +127,7 @@ def created(reply):
 
 # 1 + 6 -------------------------------------------------------------------------------------------------------------
 def test_lecture_assignment_reaches_every_group_once_example_a(cast, api):
-    """Example A: Lecture + Tutorial G3 + Practical G1 -> may notify the whole course; each student exactly once."""
+    """Example A: a Lecture -> may notify the whole course; each student exactly once, also where a Lecture and a group class overlap."""
     w = cast
     assert options(api, w, 'Lee')[w['courses'][0]] == (True, ['G1', 'G2', 'G3'])
     notice = created(publish(api, w, 'Lee', 'all'))
@@ -124,11 +135,14 @@ def test_lecture_assignment_reaches_every_group_once_example_a(cast, api):
     assert all(sees(api, w, name, notice) for name in ('Bea', 'Ali', 'Cai'))
     group = created(publish(api, w, 'Lee', 'G2'))   # the Lecture also covers a single group
     assert notified(group) == students(w, 'Ali')
+    assert options(api, w, 'Lee')[w['courses'][1]] == (True, ['G2'])
+    overlap = created(publish(api, w, 'Lee', 'all', course=1))   # Lecture + Practical G2 both reach Ali: one delivery
+    assert notified(overlap) == students(w, 'Ali')
 
 
 # 2 + 3 -------------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize('who, group, inside, outside', [('Tan', 'G1', 'Bea', ('Ali', 'Cai')),     # Tutorial, one group
-                                                         ('Wong', 'G2', 'Ali', ('Bea', 'Cai'))])   # Practical, one group
+                                                         ('Wong', 'G3', 'Cai', ('Bea', 'Ali'))])   # Practical, one group
 def test_single_group_assignment_reaches_only_that_group(cast, api, who, group, inside, outside):
     w = cast
     assert options(api, w, who)[w['courses'][0]] == (False, [group])
@@ -486,3 +500,199 @@ def test_course_notice_audience_follows_current_enrolment(cast, api, monkeypatch
         assert (delivery.title, delivery.body, delivery.read_at, delivery.created_at) == original
         assert db.get(Announcement, notice_id).attachment_path
     assert notified(notice_id) == students(w, 'Ali', 'Bea')
+
+
+# A4 (owner-approved 2026-12-06): K-02 / UAT-002 / CSQA-OBS-03 ------------------------------------------------------------
+# A scheduled notice used to reach its students only when one of them read the inbox. The lifecycle loop now calls
+# deliver_due_course_notices(); these tests call it with a controlled clock and never read the inbox before checking delivery.
+
+def _device(w, name):
+    """A synthetic Android device on a valid session for this student, so the user_notifications trigger queues pushes."""
+    from db.models import AuthSession, PushDevice
+    from domain.account_security import new_session
+    with SessionLocal.begin() as db:
+        user = db.get(User, w['students'][name][0])
+        session = new_session(db, user, 'A4 phone')
+        db.flush()
+        db.add(PushDevice(user_id=user.id, session_id=session.id, token=f'a4-{name}-{uuid4().hex}-' + 'x' * 30, platform='android',
+                          enabled=True, updated_at=utcnow()))
+
+
+def _pushes(notice_id):
+    from sqlalchemy import text
+    with SessionLocal() as db:
+        return db.execute(text('SELECT n.user_id, p.status, p.attempts, p.next_attempt_at FROM push_deliveries p '
+                               'JOIN user_notifications n ON n.id = p.notification_id WHERE n.dedupe_key = :k'),
+                          {'k': f'announcement:{notice_id}'}).all()
+
+
+def _schedule(api, w, who, group, publish_at, course=0, **extra):
+    return created(api.post('/lecturers/me/course-announcements', headers=bearer(w['staff'][who][0]),
+                            data={'course_id': w['courses'][course], 'target_group': group, 'title': f'Scheduled {uuid4().hex[:6]}',
+                                  'content': 'Synthetic scheduled notice', 'publish_start': publish_at.isoformat(), **extra}))
+
+
+def test_a4_due_scheduled_notice_is_delivered_without_any_inbox_read_exactly_once(cast, api):
+    w = cast
+    _device(w, 'Ali'), _device(w, 'Bea')
+    publish_at = utcnow() + timedelta(hours=1)
+    notice = _schedule(api, w, 'Cy', 'G2', publish_at)                       # Cy: Tutorial + Practical G2 (Example C)
+    deliver = attendance_features.deliver_due_course_notices
+    # 1. Nothing before the publication time (one second early).
+    deliver(now=publish_at - timedelta(seconds=1))   # (return values count every due notice in this shared DB, so check ours)
+    assert notified(notice) == set() and _pushes(notice) == []
+    # 2 + 3. At the publication time, with no inbox read: only G2 (Ali), one inbox row and one queued push for Ali's device.
+    deliver(now=publish_at)
+    assert notified(notice) == students(w, 'Ali')
+    pushes = _pushes(notice)
+    assert [(p.status, p.attempts) for p in pushes] == [('pending', 0)] and str(pushes[0].user_id) == w['students']['Ali'][0]
+    # 5. Repeated worker runs (and a later inbox read) add nothing.
+    for later in (publish_at, publish_at + timedelta(minutes=1), publish_at + timedelta(hours=2)):
+        deliver(now=later)
+    inbox = api.get('/notifications/inbox', headers=bearer(w['students']['Ali'][0]))
+    assert inbox.status_code == 200
+    assert [i['payload'].get('announcement_id') for i in inbox.json()['items']].count(notice) == 1
+    assert notified(notice) == students(w, 'Ali') and len(_pushes(notice)) == 1
+    # The delivery is the one the read path makes (CN-6 visibility unchanged): Ali sees it, Bea and Cai do not.
+    with SessionLocal() as db:
+        row = db.query(UserNotification).filter_by(dedupe_key=f'announcement:{notice}').one()
+        assert (row.kind, json.loads(row.payload)['announcement_id']) == ('course_announcement', notice)
+
+
+def test_a4_publisher_scope_and_recipient_eligibility_are_taken_at_publication(cast, api):
+    """CN-7: an undelivered notice follows the publisher's current teaching scope; CN-2/CN-6: the audience is the group's
+    enrolment when it is published (a student who left the group is not reached, one who joined is)."""
+    w = cast
+    publish_at = utcnow() + timedelta(hours=1)
+    revoked = _schedule(api, w, 'Lee', 'G2', publish_at)                     # Lee: Lecture (every group)
+    moving = _schedule(api, w, 'Cy', 'G2', publish_at)
+    with SessionLocal.begin() as db:
+        lee = w['staff']['Lee'][1]
+        db.query(ClassMeeting).filter_by(course_id=w['courses'][0], lecturer_id=lee).update({'lecturer_id': None})
+        db.query(Enrolment).filter_by(course_id=w['courses'][0], student_id=w['students']['Ali'][1]).update({'class_group': 'G1'})
+        db.query(Enrolment).filter_by(course_id=w['courses'][0], student_id=w['students']['Bea'][1]).update({'class_group': 'G2'})
+    attendance_features.deliver_due_course_notices(now=publish_at)
+    assert notified(revoked) == set()                                        # publisher lost the qualifying assignment
+    assert notified(moving) == students(w, 'Bea')                            # Ali moved out of G2, Bea moved in
+    assert not sees(api, w, 'Ali', moving)
+
+
+def test_a4_only_due_published_staff_course_notices_in_window_are_processed(cast, api, monkeypatch):
+    w = cast
+    now = utcnow()
+    deliver = attendance_features.deliver_due_course_notices
+    expired = _schedule(api, w, 'Cy', 'G2', now + timedelta(minutes=5), publish_end=(now + timedelta(minutes=10)).isoformat())
+    deliver(now=now + timedelta(minutes=11))
+    assert notified(expired) == set()       # its window has closed
+    stale = _schedule(api, w, 'Cy', 'G2', now + timedelta(minutes=5))
+    deliver(now=now + timedelta(days=2))
+    assert notified(stale) == set()             # older than the lookback: read path only
+    with SessionLocal.begin() as db:                                                           # an admin course notice is not touched
+        admin_notice = Announcement(title='Admin', content='Admin', faculty='x', department='x', priority='Medium', publisher='Admin',
+                                    target_scope='course', target_role='students', target_course_code=db.get(Course, w['courses'][0]).course_code,
+                                    target_group='G2', target_audience=announcements.ADMIN_NOTICE, creator_user_id=w['admin'],
+                                    publish_start=now - timedelta(minutes=1))
+        db.add(admin_notice)
+        db.flush()
+        admin_id = admin_notice.id
+    deliver(now=now)
+    assert notified(admin_id) == set()
+    # 6. Immediate publication is unchanged: delivered at once by the route, and the worker adds nothing.
+    immediate = publish(api, w, 'Cy', 'G2')
+    immediate_id = created(immediate)
+    assert immediate.json()['recipient_count'] == 1 and notified(immediate_id) == students(w, 'Ali')
+    deliver(now=utcnow())
+    assert notified(immediate_id) == students(w, 'Ali')
+
+
+def test_a4_queued_push_keeps_quiet_hours_and_retry(cast, api):
+    """7. The worker only queues; the existing push worker still applies quiet hours and its retry back-off (synthetic sender,
+    nothing leaves the machine)."""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from db.models import PushDelivery
+    from integrations import mobile_push
+    w = cast
+    _device(w, 'Ali')
+    publish_at = utcnow() - timedelta(seconds=5)
+    with SessionLocal.begin() as db:                                         # Ali is in quiet hours right now (local time)
+        user = db.get(User, w['students']['Ali'][0])
+        local = datetime.now(timezone.utc).astimezone(ZoneInfo(user.push_timezone))
+        minute = local.hour * 60 + local.minute
+        user.push_quiet_enabled, user.push_quiet_start, user.push_quiet_end = True, (minute - 30) % 1440, (minute + 30) % 1440
+    with SessionLocal.begin() as db:
+        notice = Announcement(title='Q', content='Q', faculty='Course', department='Academic', priority='Medium', publisher='CNS Cy',
+                              target_scope='course', target_role='students', target_audience=announcements.STAFF_COURSE_NOTICE,
+                              target_course_code=db.get(Course, w['courses'][0]).course_code, target_group='G2',
+                              creator_user_id=w['staff']['Cy'][0], publish_start=publish_at)
+        db.add(notice)
+        db.flush()
+        notice_id = notice.id
+    attendance_features.deliver_due_course_notices()
+    assert notified(notice_id) == students(w, 'Ali')
+    sent = []
+    sender = lambda *args: sent.append(args) or 'retry'                      # noqa: E731
+    with SessionLocal() as db:
+        (delivery_id,) = [p.id for p in db.query(PushDelivery).join(UserNotification, UserNotification.id == PushDelivery.notification_id)
+                          .filter(UserNotification.dedupe_key == f'announcement:{notice_id}')]
+    def step():
+        with SessionLocal() as db:   # the worker picks the earliest due row; make ours the only due one for this check
+            db.query(PushDelivery).filter(PushDelivery.id != delivery_id, PushDelivery.status == 'pending').update(
+                {'next_attempt_at': utcnow() + timedelta(days=30)})
+            db.commit()
+        mobile_push.deliver_one(sender=sender)
+        with SessionLocal() as db:
+            return db.get(PushDelivery, delivery_id)
+    row = step()
+    assert sent == [] and row.status == 'pending' and row.next_attempt_at > utcnow()   # postponed to the end of quiet hours
+    with SessionLocal.begin() as db:
+        db.get(User, w['students']['Ali'][0]).push_quiet_enabled = False
+        db.get(PushDelivery, delivery_id).next_attempt_at = utcnow() - timedelta(seconds=1)
+    row = step()
+    assert len(sent) == 1 and row.status == 'pending' and row.attempts == 1 and row.next_attempt_at > utcnow()   # retry back-off
+
+def test_fia02_case_variant_course_codes_cannot_be_created_so_the_notice_audience_stays_isolated(cast, api):
+    """FIA-02 (CN-6): notices match course codes case-insensitively, so a second course "se301" next to "SE301" would put
+    an unrelated course's students in SE301's audience (reproduced via a direct admin API call). Every supported course
+    mutation path must store one canonical code (trimmed, upper case) and refuse a canonical duplicate, including against
+    legacy rows written before the fix; editing a course without changing its identity still works."""
+    from routers import admin_academic
+    api.app.include_router(admin_academic.router)
+    w, admin = cast, bearer(cast['admin'])
+    with SessionLocal() as db:
+        code, other = (db.get(Course, w['courses'][i]).course_code for i in (0, 1))
+    body = lambda course_code, name='FIA-02 course': {'course_name': name, 'course_code': course_code, 'programme_id': w['programme']}
+    for variant in (code.lower(), code.capitalize(), f'  {code}  ', f'	{code.lower()} '):
+        reply = api.post('/admin/courses', json=body(variant), headers=admin)
+        assert reply.status_code == 400 and reply.json()['detail'] == 'Course code already exists', (variant, reply.text)
+    reply = api.put(f"/admin/courses/{w['courses'][1]}", json=body(code.lower(), 'FBR course 1'), headers=admin)
+    assert reply.status_code == 400, reply.text
+    assert api.post('/admin/courses', json=body('   '), headers=admin).status_code == 422
+    # Same identity, different spelling: allowed, and the stored code stays canonical.
+    reply = api.put(f"/admin/courses/{w['courses'][0]}", json=body(f' {code.lower()} ', 'FBR course 0 renamed'), headers=admin)
+    assert reply.status_code == 200 and reply.json()['course_code'] == code, reply.text
+    fresh = 'fia' + uuid4().hex[:6]
+    reply = api.post('/admin/courses', json=body(f' {fresh} '), headers=admin)
+    assert reply.status_code == 201 and reply.json()['course_code'] == fresh.upper(), reply.text
+    # A legacy lower-case row (written before the fix, never renamed by it) still blocks its upper-case twin.
+    legacy = 'lg' + uuid4().hex[:6]
+    with SessionLocal.begin() as db:
+        db.add(Course(course_code=legacy, course_name='Legacy', programme_id=w['programme']))
+    assert api.post('/admin/courses', json=body(legacy.upper()), headers=admin).status_code == 400
+    with SessionLocal() as db:
+        assert db.query(Course).filter(Course.course_code == legacy).count() == 1
+        assert {db.get(Course, w['courses'][i]).course_code for i in (0, 1)} == {code, other}
+    # The reproduced leak: a student of another course only, outside course 0's audience, never sees its notice.
+    with SessionLocal.begin() as db:
+        account = User(email=f'cns-dan-{uuid4().hex[:7]}@test.invalid', password_hash='unused', role='student', status='Active')
+        db.add(account)
+        db.flush()
+        dan = Student(user_id=account.id, name='CNS Dan', student_code=_unused_code(db, Student.student_code, 'ST', 7))
+        db.add(dan)
+        db.flush()
+        w['students']['Dan'] = (account.id, dan.id)
+        db.add(Enrolment(course_id=w['courses'][1], student_id=dan.id, class_group='G2'))
+    notice = created(publish(api, w, 'Lee', 'All'))
+    assert sees(api, w, 'Bea', notice) and not sees(api, w, 'Dan', notice)
+    assert w['students']['Dan'][0] not in notified(notice)
+

@@ -102,6 +102,8 @@ const Map<String, String> arPhrases = {
   'Cancel Class': 'إلغاء المحاضرة',
   'Cancel class': 'إلغاء المحاضرة',
   'Cancelled': 'ملغاة',
+  'Replacement class': 'الحصة البديلة',
+  'Timetable changes could not be loaded.': 'تعذّر تحميل تغييرات الجدول الدراسي.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'لا يمكن فتح البوابة بعد. تُفتح الجلسة قبل المحاضرة بساعة ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'تعذّر الوصول إلى الخادم. تأكد من تشغيل الخادم الخلفي وصحة عنوان API.',
   'Cannot reach the server. Make sure the backend is running.': 'تعذّر الوصول إلى الخادم. تأكد من تشغيل الخادم الخلفي.',

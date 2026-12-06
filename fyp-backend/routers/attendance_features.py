@@ -10,7 +10,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import or_, and_
+from sqlalchemy import func, or_, and_
 from sqlalchemy.orm import Session
 
 from db.database import get_db
@@ -53,9 +53,60 @@ def ensure_course_announcement_notifications(db: Session, user: User, student: S
     for row in student_visible_announcements(db, student):
         if not row.creator_user_id or not _new_announcement_event(user, row):
             continue
-        add_notification(db, user.id, "course_announcement" if row.target_scope == "course" else "general_announcement", row.title,
-            f"{row.target_course_code}: {row.content[:180]}" if row.target_course_code else row.content[:180], f"announcement:{row.id}",
-            {"announcement_id": row.id, "course_code": row.target_course_code})
+        _announcement_notification(db, user.id, row)
+
+
+def _announcement_notification(db: Session, user_id: str, row: Announcement) -> None:
+    add_notification(db, user_id, "course_announcement" if row.target_scope == "course" else "general_announcement", row.title,
+        f"{row.target_course_code}: {row.content[:180]}" if row.target_course_code else row.content[:180], f"announcement:{row.id}",
+        {"announcement_id": row.id, "course_code": row.target_course_code})
+
+
+SCHEDULED_NOTICE_LOOKBACK = timedelta(days=1)
+
+
+def deliver_due_course_notices(db: Session | None = None, now: datetime | None = None) -> int:
+    """K-02 / UAT-002: deliver a scheduled staff Course Notice once its publish time has passed, with nobody opening the Inbox.
+
+    The same delivery the Inbox read path makes (same rules, kind, text and dedupe key): the notice's course and group audience
+    (CN-2/CN-6), only while its publisher may still publish to that audience (CN-7, current teaching scope at publication), only to
+    accounts that existed when it was published, and at most once per student (the dedupe key; push rows are queued by the
+    user_notifications trigger, so quiet hours, retries and device/session checks stay with the push worker). Runs from the
+    lifecycle loop; repeated runs add nothing. A notice older than the lookback is left to the read path. Returns rows added."""
+    from domain.announcements import STAFF_COURSE_NOTICE, _revoked_course_notices
+    if db is None:
+        from db.database import SessionLocal
+        with SessionLocal() as session:
+            return deliver_due_course_notices(session, now)
+    now = now or utcnow()
+    due = db.query(Announcement).filter(
+        Announcement.target_scope == "course", Announcement.target_audience == STAFF_COURSE_NOTICE,
+        Announcement.is_draft == False, Announcement.creator_user_id.isnot(None),  # noqa: E712
+        func.coalesce(Announcement.target_role, "all") != "staff",
+        Announcement.publish_start.isnot(None), Announcement.publish_start <= now,
+        Announcement.publish_start > now - SCHEDULED_NOTICE_LOOKBACK,
+        or_(Announcement.publish_end.is_(None), Announcement.publish_end > now),
+    ).all()
+    revoked = _revoked_course_notices(db, due)
+    added = 0
+    for row in due:
+        if row.id in revoked:
+            continue
+        key = f"announcement:{row.id}"
+        group = (row.target_group or "all").upper()
+        candidates = db.query(User).join(Student, Student.user_id == User.id).join(Enrolment, Enrolment.student_id == Student.id) \
+            .join(Course, Course.id == Enrolment.course_id).filter(
+                func.upper(Course.course_code) == func.upper(row.target_course_code),
+                or_(group == "ALL", func.upper(Enrolment.class_group) == group),
+                ~db.query(UserNotification.id).filter(UserNotification.user_id == User.id,
+                                                      UserNotification.dedupe_key == key).exists(),
+            ).distinct().all()
+        for user in candidates:
+            if _new_announcement_event(user, row):
+                _announcement_notification(db, user.id, row)
+                added += 1
+    db.commit()
+    return added
 
 
 def ensure_staff_announcement_notifications(db, user):
@@ -81,6 +132,8 @@ def _new_announcement_event(user, announcement):
 
 def notify_timetable_change(db: Session, meeting: ClassMeeting, old_slot: str, effective_date=None) -> None:
     course = meeting.course or db.get(Course, meeting.course_id)
+    if course is None or course.semester is None or semesters.upcoming(course.semester):
+        return   # no timetable-change notices while a semester is still being set up (or for a course without one)
     new_slot = f"{meeting.day} {meeting.start}-{meeting.end}, {meeting.room}"
     effective = f" (effective {effective_date.isoformat()}, Malaysia time)" if effective_date else ""
     if meeting.lecturer_id:

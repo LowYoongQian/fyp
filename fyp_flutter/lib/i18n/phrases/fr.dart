@@ -102,6 +102,8 @@ const Map<String, String> frPhrases = {
   'Cancel Class': 'Annuler le cours',
   'Cancel class': 'Annuler le cours',
   'Cancelled': 'Annulé',
+  'Replacement class': 'Cours de remplacement',
+  'Timetable changes could not be loaded.': 'Impossible de charger les modifications de l’emploi du temps.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'Impossible d’ouvrir l’accès pour l’instant. La séance ouvre 1 heure avant le cours ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'Serveur injoignable. Vérifiez que le backend tourne et que l’adresse de l’API est correcte.',
   'Cannot reach the server. Make sure the backend is running.': 'Serveur injoignable. Vérifiez que le backend tourne.',

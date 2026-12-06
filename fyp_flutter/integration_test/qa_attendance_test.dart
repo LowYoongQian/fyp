@@ -48,7 +48,9 @@ void main() {
         'synthetic-no-camera',true,root.context,extraDetails:{'challenge_token':challengeToken});
     await work(tester,submit());
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.text('Saved on this phone'), findsOneWidget);
+    // FAF-03: since 7d270a2 an unconfirmed check-in shows the "Waiting to sync" result page (it replaced "Saved on this phone").
+    expect(find.text('Waiting to sync'), findsOneWidget);
+    expect(find.text('Saved on this phone, not confirmed. Reconnect with the app open; after class, lecturer review is required.'), findsOneWidget);
     expect(find.text('Attendance recorded'), findsNothing);
     var queued=await LocalCacheService.pendingCheckIns(owner,server);
     final pending=queued.where((r)=>r['session_id']==lesson).single;

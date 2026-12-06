@@ -39,7 +39,7 @@ def password_check(db, user, password):
     factor = factor_for(db, user.id)
     check_factor_limit(factor)
     if not verify_password(password, user.password_hash):
-        factor_failure(db, factor)
+        factor_failure(db, factor, 'Incorrect current password')  # FCL-06: a wrong password is not a wrong code
     return factor
 
 

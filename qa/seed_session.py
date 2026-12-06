@@ -31,17 +31,19 @@ teacher=request('GET','/admin/staff?search=T'+suffix,token=admin)['items'][0]
 programme=request('POST','/admin/programmes',{'code':'P2'+suffix,'name':'Phase2 Synthetic Programme'},admin,201)
 course_body={'course_code':'P2'+suffix,'course_name':'Phase2 Synthetic Attendance','programme_id':programme['id']}
 course=request('POST','/admin/courses',course_body,admin,201)
-request('POST','/admin/assignments/batch',{'course_id':course['id'],'lecturer_id':teacher['id'],'roles':['Lecturer']},admin,201)
+from datetime import timedelta
 from utils.timeutil import campus_now
 today=campus_now().date()
-request('POST','/admin/semesters',{'programme_id':programme['id'],'name':'Phase2 Synthetic Term','start_date':str(today),'semester_type':'short','course_ids':[course['id']]},admin,201)
+# Academic Model V2: set up an upcoming semester (from tomorrow), then let it start today on this synthetic database.
+term=request('POST','/admin/semesters',{'programme_id':programme['id'],'name':'Phase2 Synthetic Term','start_date':str(today+timedelta(days=1)),'semester_type':'short','course_ids':[course['id']]},admin,201)
+request('POST','/admin/semesters/'+term['id']+'/class-groups',None,admin,201)
+request('PUT','/admin/semesters/'+term['id']+'/teaching',{'course_id':course['id'],'role':'Lecture','lecturer_id':teacher['id']},admin)
 students={}
 for owner,prefix in [('A','8'),('B','7')]:
     email=f'p2-{owner.lower()}-{suffix}@student.school.edu';code='ST'+prefix+suffix
     request('POST','/admin/students',{'email':email,'password':password,'name':'Phase2 Synthetic Student '+owner,'student_code':code},admin,201)
     student=request('GET','/admin/students?search='+code,token=admin)['items'][0]
-    request('PUT','/admin/students/'+student['id']+'/programme',{'programme_id':programme['id']},admin)
-    request('POST','/admin/enrolments',{'student_id':student['id'],'course_id':course['id'],'class_group':'G1'},admin,201)
+    request('PUT','/admin/semesters/'+term['id']+'/groups/'+student['id'],{'class_group':'G1'},admin)   # sets programme, enrols G1
     students[owner]={'email':email,'id':student['id'],'code':code}
 with SessionLocal() as db:
     meeting=db.query(ClassMeeting).filter_by(course_id=course['id'],role='Lecture').one()
@@ -52,7 +54,19 @@ with SessionLocal() as db:
         item['user_id']=str(user.id)
         db.add(FaceEmbedding(student_id=student.id,embedding=struct.pack('512f',*([1.0]*512)),is_active=True))
     db.commit()
-request('PUT','/admin/timetable/'+meeting_id,{'day':today.strftime('%A'),'start':'15:00','end':'17:00','room':'Phase2 Synthetic Room'},admin)
+request('PUT','/admin/timetable/'+meeting_id,{'day':today.strftime('%A'),'start':'15:00','end':'17:00','room':'Phase2 Synthetic Room '+suffix},admin)
+from db.models import AcademicSemester
+from domain.academic_setup import freeze_started_semesters
+from domain.semesters import semester_end
+with SessionLocal() as db:
+    row=db.get(AcademicSemester,term['id']);row.start_date=today;row.end_date=semester_end(today,'short')
+    # FAF-04: the class was configured while the semester was upcoming, i.e. before its (moved) start date. Date that edit the
+    # day before, so today's 15:00 class exists whatever the real campus time of this run (production timing rules unchanged).
+    from datetime import datetime as _datetime, time as _time
+    from utils.timeutil import local_offset
+    db.get(ClassMeeting,meeting_id).effective_from=_datetime.combine(today-timedelta(days=1),_time(9))-local_offset();db.commit()
+    freeze_started_semesters(db)
+    db.refresh(row);assert row.operational is True,'synthetic setup incomplete'
 staff=request('POST','/auth/login',{'identifier':teacher_email,'password':password})['access_token']
 todays_classes=request('GET','/sessions/today',token=staff)
 assert any(row['course_id']==course['id'] and row['role']=='Lecture' for row in todays_classes)

@@ -78,7 +78,7 @@ def build_world(password_hash='unused', email_domain='test.invalid', marker=None
         programme = Programme(name=f'MAQA {marker}', code=f'MA{marker.upper()}')
         db.add(programme)
         db.flush()
-        term = AcademicSemester(programme_id=programme.id, name=f'MAQA term {marker}', start_date=monday - timedelta(days=7),
+        term = AcademicSemester(operational=True, programme_id=programme.id, name=f'MAQA term {marker}', start_date=monday - timedelta(days=7),
                                 end_date=monday + timedelta(days=27))
         db.add(term)
         db.flush()

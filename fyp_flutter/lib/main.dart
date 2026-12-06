@@ -1246,6 +1246,26 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
     }
   }
 
+  Future<List<Map<String, dynamic>>> fetchStudentTimetableChanges(DateTime monday, String expectedToken) async {
+    final owner = _studentUserId, token = studentAuthToken,
+        server = ApiConfig.getEffectiveUrl(), generation = _studentGeneration;
+    bool current() => mounted && isStudentLoggedIn && owner.isNotEmpty &&
+        token.isNotEmpty && token == expectedToken && owner == _studentUserId && token == studentAuthToken &&
+        server == ApiConfig.getEffectiveUrl() && generation == _studentGeneration;
+    if (!current()) throw StateError('Student timetable scope expired');
+    final uri = Uri.parse('$server/timetable/week-changes').replace(queryParameters: {
+      'week_start': monday.toIso8601String().split('T').first,
+    });
+    final response = await http.get(uri, headers: {
+      'Authorization': 'Bearer $token',
+      'Cache-Control': 'no-cache, no-store',
+    }).timeout(const Duration(seconds: 12));
+    if (!current() || response.statusCode != 200) {
+      throw StateError('Timetable changes unavailable');
+    }
+    return (jsonDecode(response.body) as List).cast<Map<String, dynamic>>();
+  }
+
   // Load attendance history + today's check-in status + course timetable from backend.
   Future<void> refreshStudentAttendance() async {
     final owner = _studentUserId, token = studentAuthToken,
@@ -2155,6 +2175,7 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     Widget bodyContent;
+    final timetableToken = studentAuthToken;
     switch (selectedTab) {
       case 0: // Home Landing
         bodyContent = HomeScreen(
@@ -2201,6 +2222,7 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
                       onSyncRequested: () => syncData(context),
                       onTimetableRefresh: refreshStudentTimetable,
                       onTimetableWeek: (day) => refreshStudentTimetable(onDate: day),
+                      onTimetableWeekChanges: (monday) => fetchStudentTimetableChanges(monday, timetableToken),
                       onAttendanceRefresh: refreshStudentAttendance,
                       onAnnouncementsRefresh: refreshStudentAnnouncements,
                       onCheckInComplete:

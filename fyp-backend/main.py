@@ -14,7 +14,7 @@ from sqlalchemy.exc import DBAPIError
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from db.database import SessionLocal, engine
-from db.models import Alert, FaceEmbedding, FaceEnrolmentRequest, FacePhotoCleanup, User, AuthSession, AuthFactor, AuthLoginChallenge, AuthAttempt, PushDevice, PushDelivery, AcademicSemester, Course, ClassMeeting, StudentFeedback, RiskScore, RiskUpdate, TeachingPlan, TeachingRuleVersion
+from db.models import Alert, FaceEmbedding, FaceEnrolmentRequest, FacePhotoCleanup, User, AuthSession, AuthFactor, AuthLoginChallenge, AuthAttempt, PushDevice, PushDelivery, AcademicSemester, SemesterGroup, Course, ClassMeeting, StudentFeedback, RiskScore, RiskUpdate, TeachingPlan, TeachingRuleVersion
 from domain.account_security import validate_session
 from integrations.mobile_push import push_loop
 from utils.security import decode_token
@@ -78,6 +78,7 @@ NO_STORE_PREFIXES = (
     "/analytics/risk-scores",
     "/analytics/overview",
     "/admin/timetable",
+    "/timetable/week-changes",
     "/admin/sessions",
     "/students/me/attendance-overview",
     "/students/me/attendance-requests",
@@ -257,13 +258,25 @@ async def _keep_pool_warm():
 
 
 async def _class_lifecycle_loop():
+    from domain.academic_setup import freeze_started_semesters
     from domain.risk_service import process_risk_updates
+    from routers.attendance_features import deliver_due_course_notices
     while True:
+        # D-1: freeze readiness of semesters that have started before any class is read (also runs once at startup).
+        try:
+            await asyncio.to_thread(freeze_started_semesters)
+        except Exception as error:
+            logger.warning("Semester readiness freeze failed (%s); unfrozen semesters stay closed", type(error).__name__)
         sync_class_sessions(force=True)
         try:
             await asyncio.to_thread(process_risk_updates)
         except Exception as error:
             logger.warning("At-Risk update worker could not read its queue (%s)", type(error).__name__)
+        # K-02: a scheduled Course Notice reaches its students when due, without anyone opening the Inbox.
+        try:
+            await asyncio.to_thread(deliver_due_course_notices)
+        except Exception as error:
+            logger.warning("Scheduled course notice delivery failed (%s); the inbox read path still delivers", type(error).__name__)
         await asyncio.sleep(60)
 
 
@@ -357,6 +370,7 @@ def _check_semester_schema():
         with engine.connect() as connection:
             connection.execute(select(AcademicSemester.__table__).where(false()))
             connection.execute(select(Course.semester_id).where(false()))
+            connection.execute(select(SemesterGroup.__table__).where(false()))   # Academic Model V2 (migration a3d5f7b9c1e2)
     except DBAPIError as error:
         raise RuntimeError('Semester database schema/access is not ready; run venv\\Scripts\\python.exe -m alembic upgrade head before starting the backend.') from error
 

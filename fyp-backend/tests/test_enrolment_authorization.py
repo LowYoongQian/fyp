@@ -37,7 +37,6 @@ def test_enrolment_and_student_lists_follow_teaching_scope(offering):
         all_enrolments = db.query(Enrolment).count()
         second_code = db.get(Student, second).student_code
         second_enrolment = db.query(Enrolment).filter_by(course_id=course, student_id=second).one().id
-        first_enrolment = db.query(Enrolment).filter_by(course_id=course, student_id=first).one().id
         lecture = add_lesson(db, offering, status="completed").id
         db.commit()
     assert all_students > 2 and all_enrolments > 2   # unrelated synthetic students exist, so isolation is observable
@@ -77,16 +76,15 @@ def test_enrolment_and_student_lists_follow_teaching_scope(offering):
         assert own(as_practical) == {second}
         assert client.get("/lecturers/me/enrolments", headers=as_student).status_code == 403
 
-        # Writes: no cross-group transfer or add for a tutor; the Lecture assignment keeps its course-wide right.
-        refused = client.put(f"/enrolments/{second_enrolment}/group", json={"class_group": "G1", "dry_run": True}, headers=as_tutor)
-        assert refused.status_code == 403 and "groups you teach" in refused.text
-        refused = client.put(f"/enrolments/{first_enrolment}/group", json={"class_group": "G2", "dry_run": True}, headers=as_tutor)
-        assert refused.status_code == 403
-        assert client.put(f"/enrolments/{first_enrolment}/group", json={"class_group": "G2", "dry_run": True},
-                          headers=as_lecturer).status_code != 403
-        refused = client.post("/lecturers/me/enrolments", json={"course_id": course, "student_id": str(uuid4()), "class_group": "G2"},
-                              headers=as_tutor)
-        assert refused.status_code == 403 and "groups you teach" in refused.text
+        # Writes: V2 has no staff enrolment or group write at all (#16, #17 removed); groups are set only in semester setup.
+        for headers in (as_tutor, as_lecturer):
+            gone = client.put(f"/enrolments/{second_enrolment}/group", json={"class_group": "G1", "dry_run": True}, headers=headers)
+            assert gone.status_code in (404, 405)
+            gone = client.post("/lecturers/me/enrolments", json={"course_id": course, "student_id": str(uuid4()), "class_group": "G2"},
+                               headers=headers)
+            assert gone.status_code in (404, 405)
+        with SessionLocal() as db:
+            assert {e.student_id: e.class_group for e in db.query(Enrolment).filter_by(course_id=course)} == {first: "G1", second: "G2"}
 
         # Attendance: roster and correction stay group-scoped.
         roster = client.get(f"/sessions/{lecture}/attendance", headers=as_tutor).json()["attendance_list"]

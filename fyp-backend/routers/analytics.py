@@ -70,7 +70,7 @@ def pending_teaching(db: Session = Depends(get_db), current_user: User = Depends
     closeout = TeachingPlan.details["closeout"]
     rows = ended_course_plans(db, campus_now().date()).with_entities(
         Course.id, Course.course_code, AcademicSemester.name, closeout
-    ).filter(closeout.as_string() != "[]").order_by(Course.course_code)
+    ).filter(closeout.as_string() != "[]", AcademicSemester.operational.isnot(False)).order_by(Course.course_code)  # FAF-01
     return [dict(course_id=cid, course_code=code, semester=name, **exception)
             for cid, code, name, exceptions in rows for exception in exceptions]
 
@@ -197,9 +197,12 @@ def get_analytics_overview(
     verification_counts = {"WiFi + Liveness": 0, "WiFi verified": 0, "Manual / other": 0}
     verified_records = [r for r in records if r.status == "present"]
     for record in verified_records:
-        if record.network_verified and record.liveness_passed:
+        # FIA-01: only a student's own app check-in is verification evidence (as in student history); a staff/admin-recorded
+        # present carries flags set by that override, so it counts as Manual / other.
+        genuine = record.method == "face+wifi"
+        if genuine and record.network_verified and record.liveness_passed:
             verification_counts["WiFi + Liveness"] += 1
-        elif record.network_verified:
+        elif genuine and record.network_verified:
             verification_counts["WiFi verified"] += 1
         else:
             verification_counts["Manual / other"] += 1

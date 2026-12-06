@@ -1,19 +1,16 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends
-from sqlalchemy import func
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from db.database import get_db
 from db.models import (
-    Alert,
-    AttendanceRecord,
+    ClassMeeting,
     ClassSession,
     Course,
     CourseStaffAssignment,
-    Enrolment,
     Lecturer,
-    RiskScore,
     User,
 )
 from domain.audit import log_admin_action
@@ -184,43 +181,33 @@ def delete_staff(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
 ):
-    lecturer = get_or_404(db, Lecturer, lecturer_id, detail="Lecturer profile not found")
-
+    get_or_404(db, Lecturer, lecturer_id, detail="Lecturer profile not found")
+    # Row locks: a class, staff row, course or session that names this person must wait for this decision (their FK needs the row).
+    lecturer = db.query(Lecturer).filter(Lecturer.id == lecturer_id).with_for_update().populate_existing().one()
     user_id = lecturer.user_id
-    # Read before the cascade deletes make them unavailable.
-    deleted_desc = f"{lecturer.name} ({lecturer.staff_id})"
+    if user_id:
+        db.query(User.id).filter(User.id == user_id).with_for_update().one_or_none()
+    # D-4: never deletes or edits a course; anyone still tied to teaching or to a class that happened stays.
+    held = [label for label, found in (
+        ("owns a course", db.query(Course.id).filter(Course.lecturer_id == lecturer.id).first()),
+        ("teaches a class", db.query(ClassMeeting.id).filter(ClassMeeting.lecturer_id == lecturer.id).first()),
+        ("has a staff role on a course", db.query(CourseStaffAssignment.id).filter(CourseStaffAssignment.lecturer_id == lecturer.id).first()),
+        ("opened or cancelled a class", user_id and db.query(ClassSession.id).filter(
+            or_(ClassSession.opened_by_user_id == user_id, ClassSession.cancelled_by_user_id == user_id)).first()),
+    ) if found]
+    if held:
+        db.rollback()
+        raise HTTPException(409, f"{lecturer.name} ({lecturer.staff_id}) {' and '.join(held)}, so the account cannot be deleted. "
+                                 "Move their teaching to someone else first.")
 
-    # Find all courses for this lecturer
-    courses = db.query(Course).filter(Course.lecturer_id == lecturer.id).all()
-    for course in courses:
-        # Delete course enrolments
-        db.query(Enrolment).filter(Enrolment.course_id == course.id).delete()
-        # Delete course risk scores
-        db.query(RiskScore).filter(RiskScore.course_id == course.id).delete()
-        # Delete course alerts
-        db.query(Alert).filter(Alert.course_id == course.id).delete()
-        
-        # Delete course sessions and their attendance records
-        sessions = db.query(ClassSession).filter(ClassSession.course_id == course.id).all()
-        for session in sessions:
-            db.query(AttendanceRecord).filter(AttendanceRecord.session_id == session.id).delete()
-            db.delete(session)
-            
-        # Delete Course itself
-        db.delete(course)
-        
-    # Delete lecturer profile
+    deleted_desc = f"{lecturer.name} ({lecturer.staff_id})"
     db.delete(lecturer)
-    
-    # Delete user account
     if user_id:
         user = db.query(User).filter(User.id == user_id).first()
         if user:
             db.delete(user)
-        
     db.commit()
 
-    log_admin_action(db, current_user, "DELETE_STAFF",
-                     f"Deleted staff {deleted_desc}, their courses and all related records")
+    log_admin_action(db, current_user, "DELETE_STAFF", f"Deleted staff {deleted_desc} (no teaching or class history)")
 
     return {"message": "Lecturer and corresponding account deleted successfully"}

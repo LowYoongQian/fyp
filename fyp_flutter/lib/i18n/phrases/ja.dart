@@ -102,6 +102,8 @@ const Map<String, String> jaPhrases = {
   'Cancel Class': '授業を休講にする',
   'Cancel class': '授業を休講にする',
   'Cancelled': '休講',
+  'Replacement class': '振替授業',
+  'Timetable changes could not be loaded.': '時間割の変更を読み込めませんでした。',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'まだゲートを開けません。受付は授業の 1 時間前に始まります（{v}:{v2}）。',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'サーバーに接続できません。バックエンドが起動しており、API アドレスが正しいか確認してください。',
   'Cannot reach the server. Make sure the backend is running.': 'サーバーに接続できません。バックエンドが起動しているか確認してください。',

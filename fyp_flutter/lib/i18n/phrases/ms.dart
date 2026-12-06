@@ -102,6 +102,8 @@ const Map<String, String> msPhrases = {
   'Cancel Class': 'Batalkan Kelas',
   'Cancel class': 'Batalkan kelas',
   'Cancelled': 'Dibatalkan',
+  'Replacement class': 'Kelas gantian',
+  'Timetable changes could not be loaded.': 'Perubahan jadual waktu tidak dapat dimuatkan.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'Get belum boleh dibuka. Sesi dibuka 1 jam sebelum kelas ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'Tidak dapat menghubungi pelayan. Pastikan pelayan belakang berjalan dan alamat API betul.',
   'Cannot reach the server. Make sure the backend is running.': 'Tidak dapat menghubungi pelayan. Pastikan pelayan belakang berjalan.',

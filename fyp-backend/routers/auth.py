@@ -567,7 +567,9 @@ def update_user_settings(body: UserSettingsUpdate, user: User = Depends(get_curr
 def change_password(body: ChangePasswordRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not verify_password(body.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Incorrect current password")
-    
+    if len(body.new_password) < 8:   # FCL-01: same minimum as reset-password and account creation
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+
     user.password_hash = hash_password(body.new_password)
     revoke_all(db, user)
     db.commit()

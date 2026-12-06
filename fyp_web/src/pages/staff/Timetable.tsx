@@ -7,7 +7,7 @@ import { ChevronLeft, ChevronRight, Printer, AlertTriangle, Loader2, ChevronDown
 import { useAuth } from '../../context/AuthContext';
 import { apiService } from '../../services/api';
 import { swalConfirmDelete, swalError, swalSuccess } from '../../utils/swal';
-import type { Course, CourseStaffAssignment, TimetableScope, TimetableSemester } from '../../services/api';
+import type { Course, CourseStaffAssignment, TimetableScope, TimetableSemester, TimetableWeekChange } from '../../services/api';
 import { formatDate, getMalaysiaDate, setCampusClock, semesterWeek, semesterWeeks, weekMonday } from '../../utils/campusCalendar';
 import { StudentCourseAttendance } from '../student/StudentCourseAttendance';
 import { useNotificationListRecord } from '../../hooks/useNotificationRecord';
@@ -74,6 +74,8 @@ interface TimetableEvent {
   type: 'normal' | 'replacement' | 'clashed';
   programmeId?: number | string | null;
   programmeName?: string | null;
+  dated?: { date: string; endDate: string; cancelled: boolean };
+  standalone?: boolean;
 }
 
 const DAY_NAMES: TimetableEvent['day'][] =
@@ -142,6 +144,44 @@ const clockLabel = (time?: string | null) => {
 };
 const timeRange = (start?: string | null, end?: string | null) => `${clockLabel(start)} – ${clockLabel(end)}`;
 
+const eventStatus = (event: TimetableEvent): string[] => [
+  ...(event.type === 'replacement' ? ['Replacement class'] : []),
+  ...(event.dated?.cancelled ? ['Cancelled class'] : []),
+];
+const eventTime = (event: TimetableEvent) =>
+  timeRange(event.startTime, event.endTime) +
+    (event.dated && event.dated.endDate !== event.dated.date ? ` (${event.dated.endDate})` : '');
+
+function applyWeekChanges(events: TimetableEvent[], changes: TimetableWeekChange[], dates: string[]) {
+  const result = [...events];
+  const seen = new Set<string>();
+  for (const change of changes) {
+    const start = getMalaysiaDate(new Date(change.start));
+    const end = getMalaysiaDate(new Date(change.end));
+    const date = formatDate(start);
+    const day = DAY_NAMES[dates.indexOf(date)];
+    if (!day || seen.has(change.session_id)) continue;
+    seen.add(change.session_id);
+    const dated = { date, endDate: formatDate(end), cancelled: change.status === 'cancelled' };
+    const wallClock = (value: Date) => `${String(value.getHours()).padStart(2, '0')}:${String(value.getMinutes()).padStart(2, '0')}`;
+    const startTime = wallClock(start), endTime = wallClock(end);
+    const source = events.find(event => event.noticeId === change.meeting_id);
+    const slot = source && !change.replaces_session_id && source.day === day && source.startTime === startTime;
+    if (slot) {
+      const index = events.indexOf(source);
+      result[index] = { ...source, dated, endTime, room: change.room ?? source.room };
+      continue;
+    }
+    result.push({
+      id: `session-${change.session_id}`, courseCode: change.course_code, courseName: change.course_name,
+      group: change.role ?? '', classGroup: change.class_group, day, startTime, endTime,
+      room: change.room ?? 'TBA', lecturerName: source?.lecturerName ?? '',
+      type: change.replaces_session_id ? 'replacement' : 'normal', dated, standalone: true,
+    });
+  }
+  return result.sort(byDayThenStart);
+}
+
 const DismissButton: React.FC<{ label: string; onClick: () => void }> = ({ label, onClick }) => (
   <button type="button" aria-label={label} onClick={event => { event.stopPropagation(); onClick(); }}
     className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-500 transition-colors hover:bg-black/5 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-blue dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white">
@@ -190,6 +230,9 @@ const clampToTerm = (day: string, term: { start_date: string; end_date: string }
 const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableScope; onBack: () => void; onRefused: (status: number, reason: string) => void; noticeReady: boolean }> = ({ semester, filter, onBack, onRefused, noticeReady }) => {
   const { user } = useAuth();
   const [selectedDateStr, setSelectedDateStr] = useState<string>(() => clampToTerm(formatDate(getMalaysiaDate()), semester));
+  const weekStart = formatDate(weekMonday(new Date(`${selectedDateStr}T00:00:00`)));
+  const [overlay, setOverlay] = useState<{ week: string; changes: TimetableWeekChange[]; failed: boolean }>();
+  const overlayReady = user?.role === 'admin' || (overlay?.week === weekStart && !overlay.failed);
   const [loadError, setLoadError] = useState(false);
   const loadController = useRef<AbortController | null>(null);
   const [isWeekDropdownOpen, setIsWeekDropdownOpen] = useState(false);
@@ -399,7 +442,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.user_id, semester.id, selectedDateStr]);
 
-  useLiveRefresh(() => loadTimetable(false), ['timetable'], String(user?.user_id));
+  useLiveRefresh(() => loadTimetable(false), user?.role === 'admin' ? ['timetable'] : ['timetable', 'sessions'], String(user?.user_id));
 
   const loadTimetable = async (showLoader = true) => {
     // Only the newest request may update the screen: a late answer for an older call (or another semester) is dropped.
@@ -417,7 +460,8 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
         setAssignments(assigned);
         mappedEvents = adminTimetable.map((slot: any) => ({
           id: slot.id,
-          meetingId: slot.meeting_id,
+          // Academic Model V2: only an upcoming semester's classes may be moved, edited or removed; a started one is fixed.
+          meetingId: slot.editable ? slot.meeting_id : undefined,
           noticeId: slot.meeting_id ? String(slot.meeting_id) : undefined,
           courseCode: slot.course_code,
           courseName: slot.course_name,
@@ -432,27 +476,22 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
           programmeId: slot.programme_id,
           programmeName: slot.programme_name
         }));
-      } else if (user?.role === 'student') {
-        const studentCoursesData = await apiService.studentGetCourses(semester.id, signal, selectedDateStr);
-        if (signal.aborted) return;
-        setStudentCourses(studentCoursesData);
-        mappedEvents = studentCoursesData.map(course => ({
-          id: course.id,
-          noticeId: course.meeting_id ? String(course.meeting_id) : undefined,
-          courseCode: course.course_code,
-          courseName: course.course_name,
-          group: course.role || 'Lecture',
-          classGroup: course.class_group ?? null,
-          day: (course.schedule_day as any) || 'Monday',
-          startTime: course.schedule_start || '08:00',
-          endTime: course.schedule_end || '10:00',
-          room: course.schedule_room || 'Main Hall A',
-          lecturerName: course.lecturer_name || 'TBA',
-          type: 'normal'
-        }));
       } else {
-        const lecturerTimetable = await apiService.getLecturerTimetable(semester.id, signal, selectedDateStr);
-        mappedEvents = lecturerTimetable.map(slot => ({
+        const student = user?.role === 'student';
+        const [slots, changes] = await Promise.all([
+          student ? apiService.studentGetCourses(semester.id, signal, selectedDateStr)
+            : apiService.getLecturerTimetable(semester.id, signal, selectedDateStr),
+          apiService.getTimetableWeekChanges(semester.id, weekStart, signal)
+            .then(rows => ({ rows, failed: false }))
+            .catch(error => {
+              if ([401, 403, 404].includes(error?.response?.status)) throw error;
+              return { rows: [], failed: true };
+            }),
+        ]);
+        if (signal.aborted) return;
+        setOverlay({ week: weekStart, changes: changes.rows, failed: changes.failed });
+        if (student) setStudentCourses(slots);
+        mappedEvents = slots.map(slot => ({
           id: slot.id,
           noticeId: slot.meeting_id ? String(slot.meeting_id) : undefined,
           courseCode: slot.course_code,
@@ -474,11 +513,11 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
       if (signal.aborted) return;
       const status = (err as { response?: { status?: number } })?.response?.status;
       // The server withdrew access (semester ended, or no longer in scope): stop showing it rather than report a generic failure.
-      if (status === 403 || status === 404) { setEvents([]); setStudentCourses([]); return onRefused(status, getRequestError(err, status === 403 ? 'This semester cannot be viewed.' : 'This semester is not available to you.')); }
+      if ((status === 401 && user?.role !== 'admin') || status === 403 || status === 404) { setOverlay(undefined); setEvents([]); setStudentCourses([]); return onRefused(status, getRequestError(err, status === 403 ? 'This semester cannot be viewed.' : 'This semester is not available to you.')); }
       console.error("Failed to load timetable events:", err);
       setLoadError(true);
     } finally {
-      if (showLoader && !signal.aborted) setLoading(false);
+      if (!signal.aborted && (showLoader || user?.role !== 'admin')) setLoading(false);
     }
   };
 
@@ -526,7 +565,8 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
   const days = getDaysForWeek();
 
   // Every role sees only this semester's classes: the server already returned nothing else.
-  const displayedEvents = events;
+  const displayedEvents = user?.role !== 'admin' && overlay?.week === weekStart
+    ? applyWeekChanges(events, overlay.changes, days.map(day => day.date)) : events;
 
   // Keep the badge and table tied to exactly the same persistent class rows.
   const manageableEvents = React.useMemo(
@@ -534,7 +574,17 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
     [displayedEvents]
   );
   // A week cell outside the semester's dates shows no class.
-  const eventWithinTerm = (_event: TimetableEvent, day: string) => day >= semester.start_date && day <= semester.end_date;
+  const eventWithinTerm = (event: TimetableEvent, day: string) =>
+    day >= semester.start_date && day <= semester.end_date && (!event.dated || event.dated.date === day);
+  const weekEvents = displayedEvents.filter(event => eventWithinTerm(event, days.find(day => day.name === event.day)?.date || selectedDateStr));
+  const fallbackIds = new Set(weekEvents.filter(event => {
+    if (!event.standalone || !event.dated) return false;
+    const start = toMinutes(event.startTime), end = toMinutes(event.endTime);
+    return event.type !== 'replacement' || event.dated.date !== event.dated.endDate
+      || start < 8 * 60 || end > END_HOUR * 60 || end - start < (event.dated.cancelled ? 90 : 60)
+      || weekEvents.some(other => other.id !== event.id && other.day === event.day
+        && start < toMinutes(other.endTime) && end > toMinutes(other.startTime));
+  }).map(event => event.id));
 
   // Notification target: a timetable notice carries its meeting id. It acts only after the route has confirmed (server-side) that the
   // notice's class belongs to this very semester, and then shows it in the current week of that semester.
@@ -828,6 +878,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
   });
 
   const handlePrintTimetable = async () => {
+    if (!overlayReady || (user?.role !== 'admin' && (loading || loadError))) return;
     if (printStatus === 'preparing' || printStatus === 'rendering' || printStatus === 'downloading') return;
 
     const cleanPdfText = (value: string) => value
@@ -851,7 +902,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
       const filterLabel = user?.role === 'admin'
         ? `${semester.programme ? `${semester.programme.code} | ` : ''}${semester.name}`
         : `${user?.email || 'My timetable'}`;
-      const printableEvents = displayedEvents.filter(event => eventWithinTerm(event, days.find(d => d.name === event.day)?.date || selectedDateStr)).sort(byDayThenStart);
+      const printableEvents = [...weekEvents].sort(byDayThenStart);
       const rowHeight = 14;
       const startY = 52;
       const bottomY = 190;
@@ -924,9 +975,10 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
           doc.setTextColor(30, 41, 59);
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(8.5);
-          doc.text(event.day.slice(0, 3), 18, y + 3);
+          doc.text(event.dated ? event.dated.date : event.day.slice(0, 3), 18, y + 3);
           doc.text(`${clockLabel(event.startTime)} -`, 45, y + 1.5);
-          doc.text(clockLabel(event.endTime), 45, y + 6);
+          doc.text(event.dated && event.dated.endDate !== event.dated.date
+            ? `${clockLabel(event.endTime)} (${event.dated.endDate})` : clockLabel(event.endTime), 45, y + 6);
           doc.text(cleanPdfText(event.courseCode).slice(0, 18), 82, y + 1.5);
           doc.setFont('helvetica', 'normal');
           doc.setFontSize(7.5);
@@ -935,7 +987,9 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
           doc.setFont('helvetica', 'bold');
           doc.setFontSize(8);
           const typeAndGroup = event.classGroup ? `${event.group} (${event.classGroup})` : event.group;
-          doc.text(cleanPdfText(typeAndGroup).slice(0, 24), 167, y + 3);
+          const status = eventStatus(event);
+          doc.text(cleanPdfText(typeAndGroup).slice(0, 24), 167, y + (status.length ? 0 : 3));
+          status.forEach((label, i) => doc.text(label, 167, y + 4 + i * 3));
           doc.setFont('helvetica', 'normal');
           doc.text(doc.splitTextToSize(cleanPdfText(event.room), 36).slice(0, 2), 199, y + 2);
           doc.text(doc.splitTextToSize(cleanPdfText(event.lecturerName), 39).slice(0, 2), 241, y + 2);
@@ -1081,7 +1135,9 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
     error: { title: 'Print failed', text: 'Please try again.' }
   };
   const isPrinting = printStatus === 'preparing' || printStatus === 'rendering' || printStatus === 'downloading';
-  const previewEvents = displayedEvents.slice(0, 6);
+  const previewWeek = user?.role === 'admin' ? displayedEvents : weekEvents;
+  const previewEvents = previewWeek.slice(0, 6);
+  const canPrint = user?.role === 'admin' || (overlayReady && !loading && !loadError);
   // A tutorial or practical exists once per class group that has students, so an assignment made before any group is enrolled has no class yet.
   // Say so (only for classes of this semester) instead of leaving the admin to wonder where it went; nothing is invented to fill the gap.
   const unscheduled = React.useMemo(() => {
@@ -1129,7 +1185,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
       <div role="region" aria-label="Selected semester" className="flex flex-wrap items-center gap-x-4 gap-y-3 rounded-2xl border border-blue-200/80 bg-white p-4 text-xs shadow-sm dark:border-blue-900/70 dark:bg-slate-900">
         <BackButton onClick={onBack} />
         <div className="min-w-0 flex-1"><h2 ref={headingRef} tabIndex={-1} className="break-words text-sm font-extrabold text-slate-900 focus:outline-none dark:text-white">{semester.name}</h2>
-          <p className="text-slate-500 dark:text-slate-400">{semester.course_code ? `${semester.course_code} · ${semester.course_name} · ` : ''}{semester.programme ? `${semester.programme.code} · ${semester.programme.name} · ` : ''}{semester.start_date} – {semester.end_date} · {semesterWeeks(semester.start_date, semester.end_date)} weeks · Current</p></div>
+          <p className="text-slate-500 dark:text-slate-400">{semester.course_code ? `${semester.course_code} · ${semester.course_name} · ` : ''}{semester.programme ? `${semester.programme.code} · ${semester.programme.name} · ` : ''}{semester.start_date} – {semester.end_date} · {semesterWeeks(semester.start_date, semester.end_date)} weeks · {semester.state === 'upcoming' ? 'Upcoming' : semester.state === 'ended' ? 'Previous' : 'Current'}</p></div>
       </div>
 
       {/* Main Timetable Card Container */}
@@ -1350,6 +1406,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
             <button 
               type="button"
               onClick={openPrintPreview}
+              disabled={!canPrint}
               className="flex h-10 items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 text-xs font-bold text-slate-700 shadow-sm transition-all hover:border-blue-300 hover:bg-white hover:text-brand-blue dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700/80"
             >
               <Printer className="h-4 w-4 text-slate-500 dark:text-slate-400" />
@@ -1370,7 +1427,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
           </div>
         )}
 
-        {user?.role === 'admin' && (dragHintDismissed ? (savingStatus && <div className="mb-4 flex justify-end text-xs">{savingStatus}</div>) : (
+        {user?.role === 'admin' && manageableEvents.length > 0 && (dragHintDismissed ? (savingStatus && <div className="mb-4 flex justify-end text-xs">{savingStatus}</div>) : (
           <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-blue-100 bg-blue-50/70 py-2 pl-4 pr-2 text-xs dark:border-blue-900/60 dark:bg-blue-950/30">
             <div className="flex min-w-0 items-center gap-2.5">
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white text-brand-blue shadow-sm dark:bg-blue-950 dark:text-blue-300">
@@ -1400,6 +1457,12 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
           </p>
         )}
 
+        {!loading && !loadError && overlay?.week === weekStart && overlay.failed && (
+          <div role="alert" className="mb-4 flex items-center gap-3 rounded-xl bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+            <span>Timetable changes could not be loaded.</span>
+            <button type="button" className="font-bold underline" onClick={() => void loadTimetable()}>Retry</button>
+          </div>
+        )}
         {/* Timetable Grid Schedule */}
         {loading ? (
           <LoadingRegion label="Loading timetable…"><ShimmerTimetableGrid rows={9} /></LoadingRegion>
@@ -1409,7 +1472,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
             <p className="font-semibold">This semester's timetable could not be loaded.</p>
             <button type="button" onClick={() => { void loadTimetable(); }} className="uipro-button uipro-button-secondary">Retry</button>
           </div>
-        ) : events.length === 0 ? (
+        ) : displayedEvents.length === 0 ? (
           <div role="status" className="flex min-h-[260px] flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-slate-200 bg-slate-50/60 p-10 text-center dark:border-slate-800 dark:bg-slate-900/30">
             <CalendarX2 className="h-8 w-8 text-sky-600 dark:text-sky-400" />
             <h3 className="text-base font-extrabold text-slate-800 dark:text-slate-100">No classes scheduled yet</h3>
@@ -1451,6 +1514,24 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                   })}
                 </div>
 
+                {fallbackIds.size > 0 && (
+                  <div className="grid grid-cols-[80px_repeat(7,_minmax(0,1fr))] border-b border-slate-200 dark:border-slate-800">
+                    <div />
+                    {days.map(day => (
+                      <div key={day.date} className="space-y-1 p-1">
+                        {weekEvents.filter(event => event.day === day.name && fallbackIds.has(event.id)).map(event => (
+                          <div key={event.id} data-timetable-exception={event.type === 'replacement' ? 'replacement' : 'cancelled'}
+                            className={`rounded-lg border p-2 text-xs ${getClassPalette(event.group).bg} ${getClassPalette(event.group).border}`}>
+                            <p className={`font-bold ${event.dated?.cancelled ? 'line-through' : ''}`}>{event.courseCode}</p>
+                            {eventStatus(event).map(label => <p key={label} className="text-[10px] font-bold">{label}</p>)}
+                            <p className="text-[10px]">{eventTime(event)}</p>
+                            <p className="break-words text-[10px]">{event.room}</p>
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {/* Weekly Grid Area with Time Rows */}
                 <div ref={scheduleGridRef} className={`relative grid grid-cols-[80px_repeat(7,_minmax(0,1fr))] divide-x divide-slate-100  dark:divide-slate-800 ${dragState ? 'select-none' : ''}`}>
 
@@ -1509,7 +1590,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                   {/* 7 Day Columns (Mon - Sun) */}
                   {days.map((day) => {
                     const isSelectedDay = day.date === selectedDateStr;
-                    const dayEvents = displayedEvents.filter(e => e.day === day.name && eventWithinTerm(e, day.date));
+                    const dayEvents = weekEvents.filter(e => e.day === day.name && !fallbackIds.has(e.id));
 
                     return (
                       <div 
@@ -1602,7 +1683,8 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                               onClick={() => {
                                 if (!suppressCardClickRef.current && user?.role === 'admin' && ev.meetingId) openEdit(ev);
                               }}
-                              aria-label={`${ev.courseCode} ${ev.group} ${ev.classGroup || 'all groups'}, ${ev.day} ${clockLabel(ev.startTime)} to ${clockLabel(ev.endTime)}${user?.role === 'admin' ? '. Drag to reschedule.' : ''}`}
+                              aria-label={`${ev.courseCode} ${ev.group} ${ev.classGroup || 'all groups'}, ${ev.day} ${clockLabel(ev.startTime)} to ${clockLabel(ev.endTime)}${user?.role === 'admin' && ev.meetingId ? '. Drag to reschedule.' : ''}${ev.dated ? ` · ${eventStatus(ev).join(' · ')} · ${ev.room}` : ''}`}
+                              data-timetable-exception={ev.dated ? (ev.type === 'replacement' ? 'replacement' : 'cancelled') : undefined}
                             >
                               {/* Simple Pastel Container Card */}
                               <div
@@ -1631,11 +1713,13 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                                 )}
                                 <div className="space-y-0.5">
                                   <div className="flex items-center justify-between gap-1">
-                                    <span className={`text-[11px] tracking-wide ${palette.title}`}>
+                                    <span className={`text-[11px] tracking-wide ${palette.title}${ev.dated?.cancelled ? ' line-through' : ''}`}>
                                       {ev.courseCode}
                                     </span>
                                     <div className="flex items-center gap-1">
-                                      {ev.classGroup && (
+                                      {ev.dated?.cancelled && ev.type !== 'replacement' ? (
+                                        <span className="text-[8px] font-bold text-rose-700 dark:text-rose-300">Cancelled class</span>
+                                      ) : ev.classGroup && (
                                         <span className={`rounded px-1 py-0.5 text-[8px] font-black leading-none ${palette.badge}`}>
                                           {ev.classGroup}
                                         </span>
@@ -1645,11 +1729,16 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                                   </div>
                                   {fit === 'full' && (
                                     <h4 className={`truncate text-[10.5px] leading-snug ${palette.text}`}>
-                                      {ev.courseName}
+                                      {ev.type === 'replacement' ? ev.room : ev.courseName}
                                     </h4>
                                   )}
                                 </div>
 
+                                {ev.type === 'replacement' && (
+                                  <div className="flex flex-wrap gap-x-1 text-[8px] font-bold">
+                                    {eventStatus(ev).map(label => <span key={label}>{label}</span>)}
+                                  </div>
+                                )}
                                 <div className="flex items-center justify-between text-[9.5px] font-medium opacity-95">
                                   <span data-class-time className={`whitespace-nowrap rounded-md px-1.5 ${fit === 'tiny' ? 'py-0 text-[8.5px] leading-tight' : 'py-0.5 text-[9px]'} font-bold tracking-tight ${palette.badge}`}>
                                     {timeRange(ev.startTime, ev.endTime)}
@@ -2013,7 +2102,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                         <h4 className="mt-1 text-base font-black sm:text-lg">Class Timetable</h4>
                         <p className="mt-0.5 text-[10px] font-semibold text-blue-100 sm:text-xs">{semester?.name || 'Malaysia time'} · {weekLabel}</p>
                       </div>
-                      <span className="rounded-full bg-white/15 px-3 py-1 text-[10px] font-extrabold backdrop-blur-sm">{displayedEvents.length} classes</span>
+                      <span className="rounded-full bg-white/15 px-3 py-1 text-[10px] font-extrabold backdrop-blur-sm">{previewWeek.length} classes</span>
                     </div>
                   </div>
 
@@ -2034,17 +2123,19 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
                         <div key={`pdf-preview-${event.id}`} className="grid grid-cols-[48px_1fr_auto] items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5">
                           <div className="text-center">
                             <p className="text-[10px] font-black uppercase text-brand-blue">{event.day.slice(0, 3)}</p>
+                             {event.dated && <p className="text-[9px]">{event.dated.date.slice(5)}</p>}
                           </div>
                           <div className="min-w-0 border-l border-slate-200 pl-3">
                             <p className="truncate text-[10px] font-black text-slate-800">{event.courseCode} · {event.courseName}</p>
                             <p className="mt-0.5 truncate text-[9px] font-medium text-slate-500">{event.group} · {event.classGroup || 'All groups'} · {event.room} · {event.lecturerName}</p>
+                             {eventStatus(event).map(label => <p key={label} className="text-[9px] font-bold">{label}</p>)}
                           </div>
-                          <p className="text-[9px] font-bold text-slate-500">{timeRange(event.startTime, event.endTime)}</p>
+                           <p className="text-[9px] font-bold text-slate-500">{eventTime(event)}</p>
                         </div>
                       ))
                     )}
-                    {displayedEvents.length > previewEvents.length && (
-                      <p className="text-center text-[9px] font-bold text-slate-400">+{displayedEvents.length - previewEvents.length} more in PDF</p>
+                    {previewWeek.length > previewEvents.length && (
+                      <p className="text-center text-[9px] font-bold text-slate-400">+{previewWeek.length - previewEvents.length} more in PDF</p>
                     )}
                   </div>
                 </div>
@@ -2076,7 +2167,7 @@ const TimetableBody: React.FC<{ semester: TimetableSemester; filter?: TimetableS
               <button
                 type="button"
                 onClick={handlePrintTimetable}
-                disabled={isPrinting}
+                disabled={isPrinting || !canPrint}
                 className="flex h-11 min-w-36 items-center justify-center gap-2 rounded-xl bg-brand-blue px-6 text-sm font-extrabold text-white shadow-lg shadow-blue-500/20 transition-all duration-200 hover:-translate-y-0.5 hover:bg-blue-700 hover:shadow-xl disabled:cursor-wait disabled:translate-y-0 disabled:opacity-70"
               >
                 {isPrinting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
@@ -2218,7 +2309,9 @@ const SemesterTimetable: React.FC<{ semesterId: string; filter?: TimetableScope;
   // recheck must not keep an ended semester on screen. While it is still current a transient failure leaves it open. Because this is derived
   // from the dates on every render, no late or stale response can reopen it.
   const campusToday = formatDate(getMalaysiaDate());   // read now, not the hook's value: the server's clock sample may have just replaced a wrong device clock
-  const lapsed = gate.kind === 'open' ? (campusToday > gate.semester.end_date ? 'ended' : campusToday < gate.semester.start_date ? 'upcoming' : null) : null;
+  // A semester that never ran (operational false) stays open after its end: only an admin is let in, read-only (R1).
+  // An upcoming semester the server marked editable (admin only) stays open so its timetable can be set up before the start (V2 §8.5).
+  const lapsed = gate.kind === 'open' ? (campusToday > gate.semester.end_date && gate.semester.operational !== false ? 'ended' : campusToday < gate.semester.start_date && !gate.semester.editable ? 'upcoming' : null) : null;
   if (gate.kind === 'open' && !lapsed) return <TimetableBody semester={gate.semester} filter={filter} onBack={() => openSemesterList()} onRefused={refused} noticeReady={noticeReady} />;
   const message = lapsed ? { title: 'This timetable cannot be opened', text: LAPSED[lapsed] }
     : gate.kind === 'blocked' ? { title: 'This timetable cannot be opened', text: gate.reason }

@@ -12,12 +12,14 @@ class FullTimetableScreen extends StatefulWidget {
   final List<Map<String, dynamic>> schedule;
   final Future<List<Map<String, dynamic>>> Function() onRefresh;
   final Future<List<Map<String, dynamic>>> Function(DateTime)? onWeek;
+  final Future<List<Map<String, dynamic>>> Function(DateTime)? onWeekChanges;
 
   const FullTimetableScreen({
     super.key,
     required this.schedule,
     required this.onRefresh,
     this.onWeek,
+    this.onWeekChanges,
   });
 
   @override
@@ -65,6 +67,8 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
 
   late PageController _pageController;
   late List<Map<String, dynamic>> _schedule;
+  List<Map<String, dynamic>> _changes = [];
+  bool _changesUnavailable = false;
   int _scheduleRequest = 0;
 
   @override
@@ -89,18 +93,76 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
   }
 
   Future<void> _refreshSchedule() async {
+    if (!mounted) return;
     final request = ++_scheduleRequest;
     final week = _weekMonday;
     final start = _semester?.start;
     final onDate = start != null && start.isAfter(week) ? start : week;
     final onWeek = widget.onWeek;
+    final changesRequest = widget.onWeekChanges?.call(week)
+        .then<List<Map<String, dynamic>>?>((rows) => rows, onError: (Object _) => null);
     final latestSchedule = onWeek == null || week == _thisMonday
         ? await widget.onRefresh()
         : await onWeek(onDate);
+    final changes = await changesRequest;
     if (!mounted || request != _scheduleRequest) return;
     setState(() {
       _schedule = List<Map<String, dynamic>>.from(latestSchedule);
+      _changes = changes ?? [];
+      _changesUnavailable = changesRequest != null && changes == null;
     });
+  }
+
+  List<Map<String, dynamic>> _classesForDay(int dayIndex) {
+    final date = _dateForDay(dayIndex);
+    final day = _weekDays[dayIndex];
+    final classes = _schedule.where((item) =>
+        item['day'].toString().toLowerCase() == day.toLowerCase() &&
+        (SemesterWindow.parse(item['semester'])?.contains(date) ?? true)).toList();
+    final seen = <Object>{};
+    String clock(DateTime value) => value.toIso8601String().substring(11, 16);
+    for (final change in _changes) {
+      final start = DateTime.parse(change['start']).toUtc().add(ApiConfig.campusTimezoneOffset);
+      if (calendarDate(start) != date || !seen.add(change['session_id'])) continue;
+      final end = DateTime.parse(change['end']).toUtc().add(ApiConfig.campusTimezoneOffset);
+      final isReplacement = change['replaces_session_id'] != null;
+      final meeting = change['meeting_id'];
+      final matchingSlot = isReplacement || meeting == null ? -1 : classes.indexWhere(
+          (item) => item['meetingUuid'] == meeting && item['startTime'] == clock(start));
+      final dated = {
+        'startTime': clock(start),
+        'endTime': clock(end),
+        'durationMinutes': end.difference(start).inMinutes,
+        'endDate': calendarDate(end) == date ? null : end.toIso8601String().split('T').first,
+        'cancelledClass': change['status'] == 'cancelled',
+        'replacementClass': isReplacement,
+      };
+      if (matchingSlot >= 0) {
+        final slot = classes[matchingSlot];
+        classes[matchingSlot] = {...slot, ...dated, 'room': change['room'] ?? slot['room']};
+      } else {
+        final source = _schedule.firstWhere(
+          (item) => meeting != null && item['meetingUuid'] == meeting,
+          orElse: () => const {},
+        );
+        classes.add({
+          ...dated,
+          'courseCode': change['course_code'],
+          'courseName': change['course_name'],
+          'group': change['role'] ?? 'Class',
+          'classGroup': change['class_group'],
+          'room': change['room'],
+          'lecturerName': source['lecturerName'],
+          'semester': change['semester'],
+        });
+      }
+    }
+    return classes..sort((a, b) => _timeMinutes(a['startTime']).compareTo(_timeMinutes(b['startTime'])));
+  }
+
+  String _endTimeLabel(String end, Map<String, dynamic> item) {
+    final date = item['endDate'];
+    return date == null ? _formatTimeWithAmPm(end) : '${_formatTimeWithAmPm(end)} ($date)';
   }
 
   @override
@@ -144,8 +206,8 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
     return (int.tryParse(parts[0]) ?? 0) * 60 + (int.tryParse(parts[1]) ?? 0);
   }
 
-  String _durationLabel(dynamic start, dynamic end) {
-    final minutes = math.max(0, _timeMinutes(end) - _timeMinutes(start));
+  String _durationLabel(dynamic start, dynamic end, [int? scheduledMinutes]) {
+    final minutes = math.max(0, scheduledMinutes ?? (_timeMinutes(end) - _timeMinutes(start)));
     final hours = minutes ~/ 60;
     final remaining = minutes % 60;
     if (hours == 0) return tr('{m}m', {'m': remaining});
@@ -160,6 +222,8 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
     setState(() {
       _weekMonday = monday;
       _schedule = monday == _thisMonday ? List.of(widget.schedule) : [];
+      _changes = [];
+      _changesUnavailable = false;
     });
     _refreshSchedule();
   }
@@ -426,6 +490,16 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                   ),
                 ]),
               ),
+              if (_changesUnavailable)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      Expanded(child: Text(tr('Timetable changes could not be loaded.'))),
+                      TextButton(onPressed: _refreshSchedule, child: Text(tr('Retry'))),
+                    ],
+                  ),
+                ),
               // Weekday Selector Bar
               Container(
                 color: bar,
@@ -441,6 +515,7 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                         date.day == ApiConfig.now.day;
                     return Expanded(
                       child: InkWell(
+                        key: ValueKey('timetable-day-$index'),
                         onTap: () {
                           setState(() {
                             _selectedDayIndex = index;
@@ -529,22 +604,11 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                     final selectedDayDate = _getFormattedDateForDay(dayIndex);
 
                     // Filter schedule for selected day
-                    final dayClasses =
-                        _schedule.where((item) {
-                          return item['day'].toString().toLowerCase() ==
-                                  selectedDayName.toLowerCase() &&
-                              (SemesterWindow.parse(
-                                    item['semester'],
-                                  )?.contains(_dateForDay(dayIndex)) ??
-                                  true);
-                        }).toList()..sort(
-                          (a, b) => _timeMinutes(
-                            a['startTime'],
-                          ).compareTo(_timeMinutes(b['startTime'])),
-                        );
+                    final dayClasses = _classesForDay(dayIndex);
 
                     // Separate normal classes and direct study / projects
                     final normalClasses = dayClasses.where((c) {
+                      if (c['cancelledClass'] == true || c['replacementClass'] == true) return true;
                       final grp = c['group'].toString().toLowerCase();
                       return grp != 'project' &&
                           grp != 'direct study' &&
@@ -554,6 +618,7 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                     }).toList();
 
                     final projectClasses = dayClasses.where((c) {
+                      if (c['cancelledClass'] == true || c['replacementClass'] == true) return false;
                       final grp = c['group'].toString().toLowerCase();
                       return grp == 'project' ||
                           grp == 'direct study' ||
@@ -715,6 +780,8 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                                   final start = item['startTime'] ?? '08:00';
                                   final end = item['endTime'] ?? '10:00';
                                   final group = item['group'] ?? 'Lecture';
+                                  final cancelled = item['cancelledClass'] == true;
+                                  final replacement = item['replacementClass'] == true;
 
                                   final groupStr = group
                                       .toString()
@@ -724,7 +791,7 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                                   final badgeLetter = isLecture
                                       ? 'L'
                                       : (isTutor ? 'T' : 'P');
-                                  final typeLabel = isLecture
+                                  final typeLabel = group == 'Class' ? 'Class' : isLecture
                                       ? 'Lecture'
                                       : (isTutor ? 'Tutorial' : 'Practical');
 
@@ -763,9 +830,14 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                                                       : const Color(0xFF0F172A),
                                                 ),
                                               ),
+                                              if (cancelled || replacement)
+                                                Text(
+                                                  _endTimeLabel(end, item),
+                                                  style: Theme.of(context).textTheme.labelSmall,
+                                                ),
                                               const SizedBox(height: 4),
                                               Text(
-                                                tr(_durationLabel(start, end)),
+                                                _durationLabel(start, end, item['durationMinutes'] as int?),
                                                 style: GoogleFonts.inter(
                                                   fontSize: 11,
                                                   fontWeight: FontWeight.w700,
@@ -921,12 +993,20 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                                                           const SizedBox(
                                                             height: 7,
                                                           ),
+                                                          if (replacement)
+                                                            Text(tr('Replacement class'),
+                                                                style: TextStyle(fontWeight: FontWeight.w700, color: themeColor)),
+                                                          if (cancelled)
+                                                            Text(tr('Cancelled'),
+                                                                style: TextStyle(fontWeight: FontWeight.w700,
+                                                                    color: Theme.of(context).colorScheme.error)),
 
                                                           // Course Title and Code
                                                           Text(
                                                             "${item['courseName'].toString().toUpperCase()} (${item['courseCode']})",
                                                             style: GoogleFonts.spaceGrotesk(
                                                               fontSize: 12,
+                                                              decoration: cancelled ? TextDecoration.lineThrough : null,
                                                               fontWeight:
                                                                   FontWeight
                                                                       .bold,
@@ -1205,7 +1285,7 @@ class _FullTimetableScreenState extends State<FullTimetableScreen> {
                   iconColor: const Color(0xFFD97706),
                   title: tr('Class Time'),
                   value:
-                      "${_formatTimeWithAmPm(start)} - ${_formatTimeWithAmPm(end)}",
+                      "${_formatTimeWithAmPm(start)} - ${_endTimeLabel(end, item)}",
                 ),
                 const SizedBox(height: 12),
 

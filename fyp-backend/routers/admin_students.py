@@ -4,9 +4,10 @@ from sqlalchemy.orm import Session, joinedload
 from typing import Optional
 
 from db.database import get_db
-from db.models import Course, User, Student, Enrolment, FaceEmbedding, AttendanceRecord, RiskScore, Alert
+from db.models import (AcademicSemester, AttendanceRequest, Course, User, Student, Enrolment, FaceEmbedding, AttendanceRecord, RiskScore,
+                       Alert, SemesterGroupMember)
 from routers.face_enrolment import face_version, owe_photo, settle_photo
-from utils.timeutil import iso_utc
+from utils.timeutil import campus_now, iso_utc
 from utils.security import require_admin, require_lecturer, hash_password
 from utils.db_helpers import get_or_404, ensure_unique, require_email_domain
 from domain.audit import log_admin_action
@@ -101,14 +102,25 @@ def assign_student_programme(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
 ):
-    get_or_404(db, Student, student_id, "Student")
+    current = get_or_404(db, Student, student_id, "Student").programme_id
 
     def work():
-        # Programme first, student second: the same order as an enrolment, so the two can never wait on each other.
-        lock_programmes(db, body.programme_id)
+        # Programmes first (the old one too: group placement locks it), student second: the same order as a placement.
+        lock_programmes(db, current, body.programme_id)
         student = db.query(Student).filter(Student.id == student_id).populate_existing().with_for_update().first()
         if not student:
             raise HTTPException(404, "Student not found")
+        if str(student.programme_id or "") == str(body.programme_id or ""):
+            return
+        if str(student.programme_id or "") != str(current or ""):
+            raise HTTPException(409, "This student's programme changed meanwhile. Reload and try again.")
+        # Plan #25: a group in an upcoming or running semester ties the student to its programme; an ended one is history only.
+        held = (db.query(AcademicSemester.name).join(SemesterGroupMember, SemesterGroupMember.semester_id == AcademicSemester.id)
+                .filter(SemesterGroupMember.student_id == student.id, AcademicSemester.end_date >= campus_now().date())
+                .order_by(AcademicSemester.start_date).all())
+        if held:
+            raise HTTPException(409, f"{student.student_code} has a group in {', '.join(name for (name,) in held)}. "
+                                     "Remove them from that group first, then change the programme.")
         was = student.programme.code if student.programme else "none"
         student.programme_id = body.programme_id
         db.flush()
@@ -200,21 +212,32 @@ def delete_student(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin)
 ):
-    student = get_or_404(db, Student, student_id, detail="Student profile not found")
+    get_or_404(db, Student, student_id, detail="Student profile not found")
+    # The row lock makes a concurrent check-in or request wait for this decision (their insert needs the student row).
+    student = db.query(Student).filter(Student.id == student_id).with_for_update().populate_existing().one()
+    # D-4: attendance, a request or a group in a started semester is history; the student stays.
+    started = (db.query(AcademicSemester.name).join(SemesterGroupMember, SemesterGroupMember.semester_id == AcademicSemester.id)
+               .filter(SemesterGroupMember.student_id == student.id, AcademicSemester.start_date <= campus_now().date()).first())
+    if (db.query(AttendanceRecord.id).filter(AttendanceRecord.student_id == student.id).first()
+            or db.query(AttendanceRequest.id).filter(AttendanceRequest.student_id == student.id).first()):
+        db.rollback()
+        raise HTTPException(409, f"{student.student_code} has attendance history, so the student cannot be deleted.")
+    if started:
+        db.rollback()
+        raise HTTPException(409, f"{student.student_code} has a group in {started[0]}, which has started, so the student cannot be deleted.")
 
     user_id = student.user_id
     # Read before the cascade deletes make them unavailable.
     deleted_desc = f"{student.name} ({student.student_code})"
 
-    # 1. Delete enrolments
+    # 1. Delete enrolments (upcoming group memberships go with the student by cascade)
     db.query(Enrolment).filter(Enrolment.student_id == student.id).delete()
     # 2. Delete face embedding (and owe the stored registration photo's delete in the same transaction)
     face = db.query(FaceEmbedding).filter(FaceEmbedding.student_id == student.id).first()
     photo_key = face.photo_key if face else None
     owe_photo(db, photo_key)
     db.query(FaceEmbedding).filter(FaceEmbedding.student_id == student.id).delete()
-    # 3. Delete attendance records
-    db.query(AttendanceRecord).filter(AttendanceRecord.student_id == student.id).delete()
+    # 3. (no attendance records: refused above)
     # 4. Delete risk scores
     db.query(RiskScore).filter(RiskScore.student_id == student.id).delete()
     # 5. Delete alerts
@@ -233,6 +256,6 @@ def delete_student(
     settle_photo(db, photo_key)
 
     log_admin_action(db, current_user, "DELETE_STUDENT",
-                     f"Deleted student {deleted_desc} and all related records")
+                     f"Deleted student {deleted_desc} (no attendance history)")
 
     return {"message": "Student and corresponding account deleted successfully"}

@@ -1,4 +1,7 @@
 {
+ "Replacement class": "振替授業",
+ "Cancelled class": "休講",
+ "Timetable changes could not be loaded.": "時間割の変更を読み込めませんでした。",
  "Absent": "欠席",
  "Account Status": "アカウントの状態",
  "Active": "有効",

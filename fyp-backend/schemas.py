@@ -358,6 +358,15 @@ class CourseCreate(BaseModel):
     # No schedule_* fields: the timetable lives in class_meetings and is edited through
     # /admin/timetable. Accepting them here promised a write that never happened.
 
+    @field_validator("course_code")
+    @classmethod
+    def _canonical_course_code(cls, v):
+        # FIA-02: course notices match codes case-insensitively, so "se301" must be the same course as "SE301".
+        v = v.strip().upper()
+        if not v:
+            raise ValueError("Course code is required")
+        return v
+
 class CourseResponse(BaseModel):
     id: Any
     course_name: str

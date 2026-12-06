@@ -102,6 +102,8 @@ const Map<String, String> dePhrases = {
   'Cancel Class': 'Kurs absagen',
   'Cancel class': 'Kurs absagen',
   'Cancelled': 'Abgesagt',
+  'Replacement class': 'Ersatzunterricht',
+  'Timetable changes could not be loaded.': 'Die Stundenplanänderungen konnten nicht geladen werden.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'Der Einlass kann noch nicht geöffnet werden. Die Sitzung öffnet 1 Stunde vor Kursbeginn ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'Server nicht erreichbar. Prüfe, ob das Backend läuft und die API-Adresse stimmt.',
   'Cannot reach the server. Make sure the backend is running.': 'Server nicht erreichbar. Prüfe, ob das Backend läuft.',

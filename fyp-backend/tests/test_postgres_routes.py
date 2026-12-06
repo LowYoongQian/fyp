@@ -63,9 +63,9 @@ def pg(qa_engine):
     with engine.connect() as conn:
         outer = conn.begin()
         with Session(conn, join_transaction_mode='create_savepoint') as db:
-            from routers import admin_students, admin_staff, admin_academic, academic_calendar, auth, account_security, sessions, attendance_features, analytics, llm, student_self, students, admin_attendance, face_enrolment, admin_config, medical_leave, admin_reports
+            from routers import admin_students, admin_staff, admin_academic, academic_calendar, auth, account_security, sessions, attendance_features, analytics, llm, student_self, students, admin_attendance, face_enrolment, admin_config, medical_leave, admin_reports, programme_groups
             app = FastAPI()
-            for module in (admin_students, admin_staff, admin_academic, academic_calendar, auth, account_security, sessions, attendance_features, analytics, llm, student_self, students, admin_attendance, face_enrolment, admin_config, medical_leave, admin_reports):
+            for module in (admin_students, admin_staff, admin_academic, academic_calendar, auth, account_security, sessions, attendance_features, analytics, llm, student_self, students, admin_attendance, face_enrolment, admin_config, medical_leave, admin_reports, programme_groups):
                 app.include_router(module.router)
             app.dependency_overrides[get_db] = lambda: db
             users = {}
@@ -144,16 +144,63 @@ def academic(pg):
     return programme, course, body
 
 
+# Academic Model V2: a course is a draft; classes, groups and enrolments come only from an upcoming semester's setup, and a
+# semester runs only when its setup was complete on its start date (D-1). These helpers drive that real path.
+def new_teacher(pg, code='T900009'):
+    staff = Lecturer(name='QA Teacher ' + code, staff_id=code, role='Lecturer')
+    pg[0].add(staff); pg[0].commit()
+    return staff
+
+
+def upcoming_term(pg, programme, course_ids, name='QA Term', offset=1, kind='short'):
+    """An upcoming semester (it may start tomorrow at the earliest) with group G1."""
+    start = campus_now().date() + timedelta(days=offset)
+    term = call(pg, 'POST', '/admin/semesters', dict(programme_id=programme['id'], name=name, start_date=str(start),
+                                                     semester_type=kind, course_ids=course_ids), expected=201)
+    call(pg, 'POST', f"/admin/semesters/{term['id']}/class-groups", expected=201)
+    return term
+
+
+def place(pg, term, student, group='G1', expected=200):
+    return call(pg, 'PUT', f"/admin/semesters/{term['id']}/groups/{student.id}", {'class_group': group}, expected=expected)
+
+
+def teach(pg, term, course, lecturer, role='Lecture', group=None, expected=200):
+    call(pg, 'PUT', f"/admin/semesters/{term['id']}/teaching",
+         dict(course_id=course['id'], role=role, class_group=group, lecturer_id=str(lecturer.id)), expected=expected)
+    return pg[0].query(ClassMeeting).filter_by(course_id=course['id'], role=role, class_group=group, retire_on=None).one()
+
+
+def start_term(pg, term, days_ago=0):
+    """The start date arrives (dates are locked after creation, so the test moves them) and the lifecycle freeze runs."""
+    from db.models import AcademicSemester
+    from domain.academic_setup import freeze_started_semesters
+    from domain.semesters import semester_end
+    row = pg[0].get(AcademicSemester, term['id'])
+    row.start_date = campus_now().date() - timedelta(days=days_ago)
+    row.end_date = semester_end(row.start_date, term['semester_type'])
+    pg[0].commit()
+    freeze_started_semesters(db=pg[0])
+    pg[0].refresh(row)
+    assert row.operational is True, 'the synthetic setup must be complete'
+    return row
+
+
 def test_course_crud_preserves_meeting_and_rejects_invalid_references(pg):
     programme, course, body = academic(pg)
-    meeting = pg[0].query(ClassMeeting).one(); meeting_id = str(meeting.id)
+    assert pg[0].query(ClassMeeting).count() == 0          # V2: a new course is a draft without classes
     call(pg, 'POST', '/admin/courses', body, expected=400)
-    call(pg, 'PUT', '/admin/courses/' + course['id'], {**body,'lecturer_id':str(uuid4())}, expected=400)
+    call(pg, 'POST', '/admin/courses', {**body, 'course_code': 'QA109', 'programme_id': str(uuid4())}, expected=400)
+    call(pg, 'PUT', '/admin/courses/' + course['id'], {**body,'lecturer_id':str(uuid4())}, expected=409)   # teachers come from setup only
+    term = upcoming_term(pg, programme, [course['id']])
+    meeting_id = str(teach(pg, term, course, new_teacher(pg)).id)
     result = call(pg, 'PUT', '/admin/courses/' + course['id'], {**body,'course_name':'Updated Course'})
     assert result['course_name'] == 'Updated Course'
     assert str(pg[0].query(ClassMeeting).one().id) == meeting_id
+    call(pg, 'DELETE', '/admin/programmes/' + programme['id'], expected=409)   # D-4: it still has a semester and a course
     call(pg, 'DELETE', '/admin/courses/' + course['id'])
     assert pg[0].query(ClassMeeting).count() == pg[0].query(Course).count() == 0
+    call(pg, 'DELETE', '/admin/semesters/' + term['id'])
     call(pg, 'DELETE', '/admin/programmes/' + programme['id'])
 
 
@@ -161,19 +208,28 @@ def test_semester_overlap_history_and_delete_preserves_courses(pg):
     programme, course, _ = academic(pg)
     today = campus_now().date()
     body = dict(programme_id=programme['id'],name='QA Term',start_date=str(today),semester_type='short',course_ids=[course['id']])
+    call(pg, 'POST', '/admin/semesters', body, expected=400)          # V2: a semester starts tomorrow at the earliest
+    body['start_date'] = str(today + timedelta(days=1))
     term = call(pg, 'POST', '/admin/semesters', body, expected=201)
     call(pg, 'POST', '/admin/semesters', {**body,'name':'Overlapping','course_ids':[]}, expected=409)
-    call(pg, 'PUT', '/admin/semesters/' + term['id'], {**body,'end_date':term['end_date'],'course_ids':[]}, expected=409)
+    call(pg, 'DELETE', '/admin/semesters/' + term['id'], expected=409)   # D-4: only a semester without courses is deleted
+    call(pg, 'POST', f"/admin/semesters/{term['id']}/class-groups", expected=201)
+    teach(pg, term, course, new_teacher(pg))
+    start_term(pg, term)
+    # History: once started, the semester, its course list and its course are locked.
+    call(pg, 'PUT', '/admin/semesters/' + term['id'], {**body,'course_ids':[]}, expected=409)
     call(pg, 'DELETE', '/admin/courses/' + course['id'], expected=409)
-    call(pg, 'DELETE', '/admin/semesters/' + term['id'])
+    call(pg, 'DELETE', '/admin/semesters/' + term['id'], expected=409)
     pg[0].expire_all()
-    assert pg[0].get(Course, course['id']).semester_id is None
+    assert pg[0].get(Course, course['id']).semester_id == term['id']
+    spare = call(pg, 'POST', '/admin/semesters', {**body,'name':'Spare','start_date':str(today + timedelta(days=200)),'course_ids':[]}, expected=201)
+    call(pg, 'DELETE', '/admin/semesters/' + spare['id'])
 
 
 @pytest.mark.parametrize('start,end', [('12:00','10:00'),('10:00','10:00'),('02:00','03:00'),('bad','12:00'),('10:60','12:00')])
 def test_invalid_timetable_does_not_change_saved_slot(pg, start, end):
-    academic(pg)
-    meeting = pg[0].query(ClassMeeting).one()
+    programme, course, _ = academic(pg)
+    meeting = teach(pg, upcoming_term(pg, programme, [course['id']]), course, new_teacher(pg))
     before = (meeting.day,meeting.start,meeting.end,meeting.room)
     call(pg, 'PUT', '/admin/timetable/' + str(meeting.id), dict(day='Monday',start=start,end=end,room='QA'), expected=400)
     pg[0].refresh(meeting)
@@ -188,7 +244,9 @@ def test_public_registration_cannot_create_account(pg):
 def provision(pg, kind='students'):
     body = dict(email='login@student.school.edu', password='Synthetic!123', name='QA Student', student_code='ST9000001') if kind == 'students' else dict(email='login@staff.school.edu',password='Synthetic!123',name='QA Staff',staff_id='T900001',role='Lecturer')
     call(pg, 'POST', '/admin/' + kind, body, expected=201)
-    return body, pg[0].query(Student if kind == 'students' else Lecturer).one()
+    if kind == 'students':
+        return body, pg[0].query(Student).filter_by(student_code=body['student_code']).one()
+    return body, pg[0].query(Lecturer).filter_by(staff_id=body['staff_id']).one()   # V2 fixtures add a teacher of their own
 
 
 @pytest.mark.parametrize('kind', ['students','staff'])
@@ -250,17 +308,24 @@ def before_teaching_hours(monkeypatch):
     monkeypatch.setattr(admin_academic, 'campus_now', lambda: morning)
 
 
-def test_assignment_create_duplicate_remove_and_timetable_room_conflict(pg, before_teaching_hours):
+def test_teaching_repeat_clear_and_timetable_room_conflict(pg, before_teaching_hours):
+    from db.models import CourseStaffAssignment
     _,staff=provision(pg,'staff')
     programme,course,body=academic(pg)
-    assignment=dict(course_id=course['id'],lecturer_id=str(staff.id),role='Lecturer')
-    saved=call(pg,'POST','/admin/assignments',assignment,expected=201)
-    call(pg,'POST','/admin/assignments',assignment,expected=400)
-    call(pg,'DELETE','/admin/assignments/'+saved['id'])
-    second=call(pg,'POST','/admin/courses',{**body,'course_code':'QA102'},expected=201)
-    meetings=pg[0].query(ClassMeeting).all()
-    first=next(m for m in meetings if str(m.course_id)==course['id'])
-    other=next(m for m in meetings if str(m.course_id)==second['id'])
+    term=upcoming_term(pg,programme,[course['id']])
+    cell=dict(course_id=course['id'],role='Lecture',class_group=None,lecturer_id=str(staff.id))
+    path=f"/admin/semesters/{term['id']}/teaching"
+    assert call(pg,'PUT',path,cell)['changed'] is True
+    assert call(pg,'PUT',path,cell)['changed'] is False                  # the same cell again adds nothing
+    first=pg[0].query(ClassMeeting).one()
+    assert pg[0].query(CourseStaffAssignment).count()==1
+    call(pg,'DELETE','/admin/timetable/'+str(first.id))                  # clearing the cell removes class and staff row
+    assert pg[0].query(ClassMeeting).count()==pg[0].query(CourseStaffAssignment).count()==0
+    first=teach(pg,term,course,staff)
+    # Another programme's semester on the same dates shares only the rooms (other teacher, other students).
+    other_programme=call(pg,'POST','/admin/programmes',{'code':'QB','name':'Synthetic B'},expected=201)
+    second=call(pg,'POST','/admin/courses',{**body,'course_code':'QA102','programme_id':other_programme['id']},expected=201)
+    other=teach(pg,upcoming_term(pg,other_programme,[second['id']],name='QB Term'),second,new_teacher(pg))
     call(pg,'PUT','/admin/timetable/'+str(first.id),dict(day='Monday',start='10:00',end='12:00',room='QA Room'))
     call(pg,'PUT','/admin/timetable/'+str(other.id),dict(day='Monday',start='11:00',end='13:00',room='QA Room'),expected=400)
     call(pg,'PUT','/admin/timetable/'+str(other.id),dict(day='Monday',start='12:00',end='14:00',room='QA Room'))
@@ -274,15 +339,21 @@ def test_concurrent_attendance_database_guard_keeps_one_record(pg):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
     from sqlalchemy.exc import IntegrityError
-    from db.models import ClassSession, AttendanceRecord
+    from db.models import ClassSession, AttendanceRecord, AcademicSemester, Programme
     engine=pg[0].get_bind().engine
+    today=campus_now().date()
     with Session(engine) as db:
+        programme=Programme(code='QA-RACE',name='Synthetic Race')
+        db.add(programme);db.flush()
+        term=AcademicSemester(programme_id=programme.id,name='Race term',start_date=today,end_date=today+timedelta(days=48),operational=True)
+        db.add(term);db.flush()
         student=Student(name='Concurrent Synthetic',student_code='ST9900099')
-        course=Course(course_code='QA-RACE',course_name='Synthetic Race')
+        course=Course(course_code='QA-RACE',course_name='Synthetic Race',programme_id=programme.id,semester_id=term.id)
         db.add_all([student,course]);db.flush()
         lesson=ClassSession(course_id=course.id,class_group='G1',status='open',is_open=True)
         db.add(lesson);db.flush()
         student_id,course_id,session_id=student.id,course.id,lesson.id
+        term_id,programme_id=term.id,programme.id
         db.commit()
     barrier=Barrier(2)
     def write():
@@ -307,6 +378,8 @@ def test_concurrent_attendance_database_guard_keeps_one_record(pg):
             db.query(ClassSession).filter_by(id=session_id).delete()
             db.query(Student).filter_by(id=student_id).delete()
             db.query(Course).filter_by(id=course_id).delete()
+            db.query(AcademicSemester).filter_by(id=term_id).delete()
+            db.query(Programme).filter_by(id=programme_id).delete()
             db.commit()
 
 
@@ -317,11 +390,14 @@ def attendance_context(pg):
     login=call(pg,'POST','/auth/login',dict(identifier=body['email'],password=body['password']),role='anonymous')
     pg[2]['enrolled']={'Authorization':'Bearer '+login['access_token']}
     programme,course,_=academic(pg)
-    today=campus_now().date()
-    call(pg,'POST','/admin/semesters',dict(programme_id=programme['id'],name='Attendance Term',start_date=str(today),semester_type='short',course_ids=[course['id']]),expected=201)
+    term=upcoming_term(pg,programme,[course['id']],name='Attendance Term')
+    place(pg,term,student)                       # the group placement enrols the student in G1
+    teach(pg,term,course,new_teacher(pg))
+    start_term(pg,term)
+    assert pg[0].query(Enrolment).filter_by(student_id=student.id,course_id=course['id'],class_group='G1').count()==1
     now=utcnow()
     lesson=ClassSession(course_id=course['id'],class_group='G1',is_open=True,status='open',opened_at=now-timedelta(minutes=5),scheduled_start=now-timedelta(minutes=5),scheduled_end=now+timedelta(minutes=55))
-    pg[0].add_all([Enrolment(student_id=student.id,course_id=course['id'],class_group='G1'),lesson]);pg[0].commit()
+    pg[0].add(lesson);pg[0].commit()
     return student,lesson
 
 
@@ -381,20 +457,25 @@ def test_failed_face_preconditions_never_write_attendance(pg, reason, detail):
 
 
 def test_enrolment_checks_programme_and_duplicate_across_multiple_courses(pg):
+    from sqlalchemy.exc import IntegrityError
     from db.models import Enrolment
     _,student=provision(pg)
     programme,course,body=academic(pg)
     second=call(pg,'POST','/admin/courses',{**body,'course_code':'QA102'},expected=201)
-    today=campus_now().date()
-    call(pg,'POST','/admin/semesters',dict(programme_id=programme['id'],name='Allocation term',start_date=str(today),semester_type='short',course_ids=[course['id'],second['id']]),expected=201)
-    payload=dict(student_id=str(student.id),course_id=course['id'],class_group='G1')
-    call(pg,'POST','/admin/enrolments',payload,expected=400)
+    term=upcoming_term(pg,programme,[course['id'],second['id']],name='Allocation term')
+    other=call(pg,'POST','/admin/programmes',{'code':'QB','name':'Other'},expected=201)
+    call(pg,'PUT','/admin/students/'+str(student.id)+'/programme',dict(programme_id=other['id']))
+    place(pg,term,student,expected=400)                                  # a student of another programme
     assert pg[0].query(Enrolment).count()==0
     call(pg,'PUT','/admin/students/'+str(student.id)+'/programme',dict(programme_id=programme['id']))
-    call(pg,'POST','/admin/enrolments',payload,expected=201)
-    call(pg,'POST','/admin/enrolments',{**payload,'course_id':second['id']},expected=201)
-    call(pg,'POST','/admin/enrolments',payload,expected=400)
+    assert place(pg,term,student)['saved'] is True
+    assert place(pg,term,student)['saved'] is False                      # placing again duplicates nothing
     assert {row.course_id for row in pg[0].query(Enrolment)} == {course['id'], second['id']}
+    with pytest.raises(IntegrityError):
+        with pg[0].begin_nested():
+            pg[0].add(Enrolment(student_id=student.id,course_id=course['id'],class_group='G1'))
+            pg[0].flush()
+    assert pg[0].query(Enrolment).count()==2
 
 
 def test_notifications_recipient_isolation_read_idempotency_and_inbox_count(pg):
@@ -631,15 +712,14 @@ def test_flow_b_staff_opens_student_checks_in_auto_closes_at_5pm_three_roles_agr
     student_body,student=provision(pg)
     teacher_body,teacher=provision(pg,'staff')
     programme,course,body=academic(pg)
-    call(pg,'PUT','/admin/courses/'+course['id'],{**body,'lecturer_id':str(teacher.id)})
     today=campus_now().date()
-    meeting=pg[0].query(ClassMeeting).one()
+    term=upcoming_term(pg,programme,[course['id']],name='Flow B Term')
+    place(pg,term,student)
+    meeting=teach(pg,term,course,teacher)
     # The timetable must already be effective when the simulated 3pm lesson starts.
     monkeypatch.setattr('routers.admin_academic.utcnow', lambda: datetime.combine(today, time(6)))
     call(pg,'PUT','/admin/timetable/'+str(meeting.id),dict(day=today.strftime('%A'),start='15:00',end='17:00',room='Flow B Room'))
-    call(pg,'POST','/admin/semesters',dict(programme_id=programme['id'],name='Flow B Term',start_date=str(today),semester_type='short',course_ids=[course['id']]),expected=201)
-    call(pg,'PUT','/admin/students/'+str(student.id)+'/programme',dict(programme_id=programme['id']))
-    call(pg,'POST','/admin/enrolments',dict(student_id=str(student.id),course_id=course['id'],class_group='G1'),expected=201)
+    start_term(pg,term)
     for role,identity in [('flow_student',student_body),('flow_staff',teacher_body)]:
         result=call(pg,'POST','/auth/login',dict(identifier=identity['email'],password=identity['password']),role='anonymous')
         pg[2][role]={'Authorization':'Bearer '+result['access_token']}
@@ -781,17 +861,14 @@ def test_class_today_reuses_regular_row_and_includes_staff_replacement(pg, monke
 
     staff_body, staff = provision(pg, 'staff')
     programme, course, course_body = academic(pg)
-    call(pg, 'PUT', '/admin/courses/' + course['id'], {**course_body, 'lecturer_id': str(staff.id)})
     signed_in = call(pg, 'POST', '/auth/login', {'identifier': staff_body['staff_id'], 'password': staff_body['password']}, role='anonymous')
     pg[2]['teacher'] = {'Authorization': 'Bearer ' + signed_in['access_token']}
     today = campus_now().date()
-    meeting = pg[0].query(ClassMeeting).one()
+    term = upcoming_term(pg, programme, [course['id']], name='Synthetic Today Term')
+    meeting = teach(pg, term, course, staff)
     monkeypatch.setattr('routers.admin_academic.utcnow', lambda: datetime.combine(today, time(6)))
     call(pg, 'PUT', f'/admin/timetable/{meeting.id}', {'day': today.strftime('%A'), 'start': '15:00', 'end': '17:00', 'room': 'Room A'})
-    call(pg, 'POST', '/admin/semesters', {
-        'programme_id': programme['id'], 'name': 'Synthetic Today Term',
-        'start_date': str(today), 'semester_type': 'short', 'course_ids': [course['id']],
-    }, expected=201)
+    start_term(pg, term)
     now = datetime.combine(today, time(7, 30))
     monkeypatch.setattr(sessions, 'utcnow', lambda: now)
     monkeypatch.setattr(sessions, 'campus_now', lambda: now + timedelta(hours=8))
@@ -863,18 +940,18 @@ def test_face_registration_model_unavailable_fails_closed_and_does_not_register(
 @pytest.mark.parametrize('resource', ['room','teacher'])
 def test_runtime_auto_allocation_respects_partially_overlapping_manual_slots(pg,resource):
     """A valid manual19-21 lesson cannot be double-booked by a new20-22 lesson."""
-    programme=call(pg,'POST','/admin/programmes',dict(code='RUNTIME',name='Synthetic runtime'),expected=201)
-    teacher=None
-    if resource=='teacher':
-        _,teacher=provision(pg,'staff')
-    body=dict(course_code='RUNTIME1',course_name='Synthetic first',programme_id=programme['id'],
-              lecturer_id=str(teacher.id) if teacher else None)
-    first=call(pg,'POST','/admin/courses',body,expected=201)
-    old=pg[0].query(ClassMeeting).filter_by(course_id=first['id']).one()
-    call(pg,'PUT','/admin/timetable/'+str(old.id),dict(day='Monday',start='19:00',end='21:00',
-         room='Other Synthetic Room' if teacher else 'Lab 2'))
-    second=call(pg,'POST','/admin/courses',{**body,'course_code':'RUNTIME2','course_name':'Synthetic second'},expected=201)
-    new=pg[0].query(ClassMeeting).filter_by(course_id=second['id']).one()
+    teacher=provision(pg,'staff')[1] if resource=='teacher' else None
+    placed=[]
+    for index,code in enumerate(('RUNTIME1','RUNTIME2')):
+        # Separate programmes on the same dates: only the room (or the teacher) is shared.
+        programme=call(pg,'POST','/admin/programmes',dict(code='P'+code,name='Synthetic '+code),expected=201)
+        course=call(pg,'POST','/admin/courses',dict(course_code=code,course_name='Synthetic '+code,programme_id=programme['id']),expected=201)
+        term=upcoming_term(pg,programme,[course['id']],name=code)
+        placed.append(teach(pg,term,course,teacher or new_teacher(pg,f'T90001{index}')))
+        if index==0:
+            call(pg,'PUT','/admin/timetable/'+str(placed[0].id),dict(day='Monday',start='19:00',end='21:00',
+                 room='Other Synthetic Room' if teacher else 'Lab 2'))
+    old,new=placed
     pg[0].refresh(old)
     minute=lambda value:int(value.split(':')[0])*60+int(value.split(':')[1])
     overlap=new.day==old.day and minute(new.start)<minute(old.end) and minute(old.start)<minute(new.end)
@@ -884,18 +961,21 @@ def test_runtime_auto_allocation_respects_partially_overlapping_manual_slots(pg,
 
 
 def test_runtime_auto_allocation_allows_touching_manual_slot(pg):
+    # Same semester, same teacher, same group: a slot that only touches is no clash for room, teacher or group.
     programme,first,body=academic(pg)
-    old=pg[0].query(ClassMeeting).filter_by(course_id=first['id']).one()
-    call(pg,'PUT','/admin/timetable/'+str(old.id),dict(day='Monday',start='18:00',end='20:00',room='Lab 2'))
     second=call(pg,'POST','/admin/courses',{**body,'course_code':'QA102'},expected=201)
-    new=pg[0].query(ClassMeeting).filter_by(course_id=second['id']).one()
+    term=upcoming_term(pg,programme,[first['id'],second['id']])
+    staff=new_teacher(pg)
+    old=teach(pg,term,first,staff)
+    call(pg,'PUT','/admin/timetable/'+str(old.id),dict(day='Monday',start='18:00',end='20:00',room='Lab 2'))
+    new=teach(pg,term,second,staff)
     assert (new.day,new.start,new.end,new.room)==('Monday','20:00','22:00','Lab 2')
 
 
 @pytest.mark.parametrize("term_type,end_date", [("short", "2027-02-21"), ("long", "2027-04-11")])
 def test_semester_end_counts_both_calendar_dates(pg, monkeypatch, term_type, end_date):
-    from routers import academic_calendar
-    monkeypatch.setattr(academic_calendar, "campus_now", lambda: datetime(2027, 1, 4))
+    from domain import semesters
+    monkeypatch.setattr(semesters, "campus_now", lambda: datetime(2027, 1, 3))
     programme, course, _ = academic(pg)
     result = call(pg, "POST", "/admin/semesters", {
         "programme_id": programme["id"], "name": "Test term", "start_date": "2027-01-04",
@@ -908,20 +988,23 @@ def test_enrolment_protects_group_hours_before_absences_are_materialized(pg):
     db = pg[0]
     _, student = provision(pg)
     programme, course, _ = academic(pg)
-    call(pg, "PUT", f"/admin/students/{student.id}/programme", {"programme_id": programme["id"]})
+    term = upcoming_term(pg, programme, [course["id"]])
+    call(pg, "POST", f"/admin/semesters/{term['id']}/class-groups", expected=201)   # G2
+    teach(pg, term, course, new_teacher(pg))
     def enrol(group):
-        call(pg, "POST", "/admin/enrolments", dict(student_id=student.id, course_id=course["id"], class_group=group), expected=201)
-        return db.query(Enrolment).one().id
-    original = enrol("G6")
-    call(pg, "DELETE", f"/admin/enrolments/{original}")
-    corrected = enrol("G7")
-    other = ClassSession(course_id=course["id"], class_group="G6", status="completed", is_open=False)
+        place(pg, term, student, group)
+        return db.query(Enrolment).one()
+    original = enrol("G1")
+    corrected = enrol("G2")                     # before the start a move is free and regroups the same enrolment
+    assert corrected.id == original.id and corrected.class_group == "G2"
+    owed = enrol("G1").id
+    start_term(pg, term)
+    other = ClassSession(course_id=course["id"], class_group="G1", status="completed", is_open=False)
     db.add(other)
     db.commit()
-    call(pg, "DELETE", f"/admin/enrolments/{corrected}")
-    owed = enrol("G6")
     assert db.query(AttendanceRecord).count() == 0
-    call(pg, "DELETE", f"/admin/enrolments/{owed}", expected=409)
+    call(pg, "DELETE", f"/admin/semesters/{term['id']}/groups/{student.id}", expected=409)
+    place(pg, term, student, "G2", expected=409)
     # A missing mark for the one-hour tutorial remains in the denominator.
     lecture = ClassSession(course_id=course["id"], class_group="All", status="completed", is_open=False,
                            scheduled_start=datetime(2026, 11, 2, 1), scheduled_end=datetime(2026, 11, 2, 3))
@@ -937,116 +1020,118 @@ def test_enrolment_protects_group_hours_before_absences_are_materialized(pg):
     lecture.status = other.status = "open"
     db.add(AttendanceRecord(student_id=student.id, session_id=other.id, status="present"))
     db.commit()
-    call(pg, "DELETE", f"/admin/enrolments/{owed}", expected=409)
-    assert db.query(Enrolment).one().id == owed
+    call(pg, "DELETE", f"/admin/semesters/{term['id']}/groups/{student.id}", expected=409)
+    assert (db.query(Enrolment).one().id, db.query(Enrolment).one().class_group) == (owed, "G1")
 
 
 def test_materialized_session_freezes_only_its_local_day(pg, monkeypatch):
     from db.models import ClassSession
     from routers import admin_academic
     db = pg[0]
-    _, course, _ = academic(pg)
-    slot = db.query(ClassMeeting).one()
-    slot.day, slot.start, slot.end = "Monday", "09:00", "11:00"
+    programme, course, _ = academic(pg)
+    term = upcoming_term(pg, programme, [course["id"]])
+    slot = teach(pg, term, course, new_teacher(pg))
+    call(pg, "PUT", f"/admin/timetable/{slot.id}", dict(day="Monday", start="09:00", end="11:00", room=slot.room))
+    start_term(pg, term)
+    db.refresh(slot)
     held = ClassSession(course_id=course["id"], meeting_id=slot.id, class_group="All", is_open=False,
                         status="completed", scheduled_start=datetime(2027, 1, 4, 1), scheduled_end=datetime(2027, 1, 4, 3))
     db.add(held)
     db.commit()
     held_id, original_start, original_end = held.id, held.scheduled_start, held.scheduled_end
-    monkeypatch.setattr(admin_academic, "sync_class_sessions", lambda **kw: None)
     monkeypatch.setattr(admin_academic, "campus_now", lambda: datetime(2027, 1, 4, 22))
     path = f"/admin/timetable/{slot.id}"
     body = dict(day=slot.day, start=slot.start, end=slot.end, room=slot.room)
     for change in (dict(start="08:00"), dict(end="12:00"), dict(day="Tuesday")):
         call(pg, "PUT", path, {**body, **change}, expected=409)
-    # The next Monday's live window is protected even before its row exists.
     monkeypatch.setattr(admin_academic, "campus_now", lambda: datetime(2027, 1, 11, 9, 30))
     call(pg, "PUT", path, {**body, "end": "12:00"}, expected=409)
     monkeypatch.setattr(admin_academic, "campus_now", lambda: datetime(2027, 1, 5, 0, 1))
-    call(pg, "PUT", path, {**body, "start": "08:00"})
+    call(pg, "PUT", path, {**body, "start": "08:00"}, expected=409)
+    db.refresh(slot)
+    assert (slot.day, slot.start, slot.end) == ("Monday", "09:00", "11:00")
     db.refresh(held)
     assert (held.id, held.status, held.scheduled_start, held.scheduled_end) == (held_id, "completed", original_start, original_end)
     assert db.query(ClassSession).count() == 1
 
 
-def test_batch_roles_are_atomic_and_retries_keep_the_same_meetings(pg, monkeypatch):
-    from db.models import CourseStaffAssignment, Enrolment
-    from routers import admin_academic
+def test_teaching_cells_are_atomic_and_retries_keep_the_same_classes(pg, monkeypatch):
+    from db.models import CourseStaffAssignment
+    from domain import academic_setup
     db = pg[0]
     _, staff = provision(pg, "staff")
     _, student = provision(pg)
-    _, course, _ = academic(pg)
-    db.add(Enrolment(course_id=course["id"], student_id=student.id, class_group="G6"))
-    db.commit()
-    path = "/admin/assignments/batch"
-    body = dict(course_id=course["id"], lecturer_id=staff.id)
-    def save(roles, expected=201):
-        return call(pg, "POST", path, {**body, "roles": roles}, expected=expected)
-    real_add = admin_academic.add_missing_meetings
-    def fail_practical(db, course_id, assignments, groups):
-        if assignments[0].role == "Practical":
+    programme, course, _ = academic(pg)
+    term = upcoming_term(pg, programme, [course["id"]])
+    place(pg, term, student)
+    def save(role, group, lecturer=staff, expected=200):
+        return call(pg, "PUT", f"/admin/semesters/{term['id']}/teaching",
+                    dict(course_id=course["id"], role=role, class_group=group, lecturer_id=str(lecturer.id)), expected=expected)
+    real_pick = academic_setup.pick_slot_for_new
+    def full(db, course_id, lecturer_id, role, class_group=None):
+        if role == "Practical":
             raise ValueError("No practical slots available")
-        return real_add(db, course_id, assignments, groups)
+        return real_pick(db, course_id, lecturer_id, role, class_group)
     with monkeypatch.context() as patch:
-        patch.setattr(admin_academic, "add_missing_meetings", fail_practical)
-        save(["Lecturer", "Tutor", "Practical"], 400)
-    assert db.query(CourseStaffAssignment).count() == 0
-    assert db.query(ClassMeeting).one().lecturer_id is None
-    for roles in (["Lecturer"], ["Lecturer", "Tutor"], ["Lecturer", "Tutor", "Practical"]):
-        saved = save(roles)
-        assert [r["role"] for r in saved] == roles
+        patch.setattr(academic_setup, "pick_slot_for_new", full)
+        save("Practical", "G1", expected=409)
+    assert db.query(CourseStaffAssignment).count() == db.query(ClassMeeting).count() == 0
+    for count, (role, group) in enumerate((("Lecture", None), ("Tutor", "G1"), ("Practical", "G1")), 1):
+        assert save(role, group)["changed"] is True
         meetings = {m.id for m in db.query(ClassMeeting)}
-        assert len(meetings) == len(roles)
-        assert save(roles) == saved
+        assert len(meetings) == count
+        assert save(role, group)["changed"] is False
         assert {m.id for m in db.query(ClassMeeting)} == meetings
+    assert sorted(r.role for r in db.query(CourseStaffAssignment)) == ["Lecturer", "Practical", "Tutor"]
     second = Lecturer(name="Second tutor", staff_id="T900002", role="Tutor")
     db.add(second)
     db.commit()
-    call(pg, "POST", path, {**body, "lecturer_id": second.id, "roles": ["Tutor"]}, expected=409)
+    save("Tutor", "G1", lecturer=second)
     assert {m.id for m in db.query(ClassMeeting)} == meetings
+    assert db.query(ClassMeeting).filter_by(role="Tutor").one().lecturer_id == second.id
 
 
-def test_assigning_lecturer_rejects_overlapping_lecture_without_saving_roles(pg, before_teaching_hours):
+def test_teaching_rejects_a_teacher_busy_at_that_time_without_saving(pg, before_teaching_hours):
     from db.models import CourseStaffAssignment
     db = pg[0]
     _, staff = provision(pg, "staff")
-    _, first, body = academic(pg)
-    second = call(pg, "POST", "/admin/courses", {**body, "course_code": "QA102"}, expected=201)
-    for course, room in ((first, "Lab 1"), (second, "Lab 2")):
-        slot = db.query(ClassMeeting).filter_by(course_id=course["id"]).one()
-        call(pg, "PUT", f"/admin/timetable/{slot.id}",
-             dict(day="Monday", start="10:00", end="12:00", room=room))
-    call(pg, "POST", "/admin/assignments/batch",
-         dict(course_id=first["id"], lecturer_id=staff.id, roles=["Lecturer"]), expected=201)
-    call(pg, "POST", "/admin/assignments/batch",
-         dict(course_id=second["id"], lecturer_id=staff.id, roles=["Tutor", "Lecturer"]), expected=409)
-    assert db.query(CourseStaffAssignment).filter_by(course_id=second["id"]).count() == 0
-    assert db.query(ClassMeeting).filter_by(course_id=second["id"]).one().lecturer_id is None
+    placed = []
+    for index, (code, room) in enumerate((("QA101", "Lab 1"), ("QA102", "Lab 2"))):
+        programme = call(pg, "POST", "/admin/programmes", dict(code="P" + code, name="Synthetic " + code), expected=201)
+        course = call(pg, "POST", "/admin/courses", dict(course_code=code, course_name="Synthetic " + code, programme_id=programme["id"]), expected=201)
+        term = upcoming_term(pg, programme, [course["id"]], name=code)
+        slot = teach(pg, term, course, new_teacher(pg, f"T90002{index}"))
+        call(pg, "PUT", f"/admin/timetable/{slot.id}", dict(day="Monday", start="10:00", end="12:00", room=room))
+        placed.append((term, course, slot))
+    (first_term, first, _), (second_term, second, other) = placed
+    teach(pg, first_term, first, staff)
+    before = other.lecturer_id
+    teach_path = f"/admin/semesters/{second_term['id']}/teaching"
+    call(pg, "PUT", teach_path, dict(course_id=second["id"], role="Lecture", class_group=None, lecturer_id=str(staff.id)), expected=409)
+    assert db.query(CourseStaffAssignment).filter_by(course_id=second["id"], lecturer_id=staff.id).count() == 0
+    db.refresh(other)
+    assert other.lecturer_id == before
 
 
 def test_disjoint_semesters_can_reuse_room_and_teacher(pg):
-    from db.models import AcademicSemester
-    db = pg[0]
     programme, course, body = academic(pg)
     next_course = call(pg, "POST", "/admin/courses", {**body, "course_code": "QA102"}, expected=201)
-    today = campus_now().date()
-    for item, offset in ((course, -60), (next_course, 1)):
-        term = AcademicSemester(programme_id=programme["id"], name=item["course_code"],
-                                start_date=today+timedelta(days=offset), end_date=today+timedelta(days=offset+48))
-        db.add(term)
-        db.flush()
-        db.get(Course, item["id"]).semester_id = term.id
-    db.commit()
-    old = db.query(ClassMeeting).filter_by(course_id=course["id"]).one()
-    new = db.query(ClassMeeting).filter_by(course_id=next_course["id"]).one()
+    staff = new_teacher(pg)
+    earlier = upcoming_term(pg, programme, [course["id"]], name="QA101")
+    old = teach(pg, earlier, course, staff)
+    start_term(pg, earlier, days_ago=60)                  # ran and ended 12 days ago
+    later = upcoming_term(pg, programme, [next_course["id"]], name="QA102")
+    new = teach(pg, later, next_course, staff)
+    pg[0].refresh(old)
     call(pg, "PUT", f"/admin/timetable/{new.id}", dict(day=old.day, start=old.start, end=old.end, room=old.room))
 
-@pytest.mark.parametrize("scope", ["course", "semester"])
+
+@pytest.mark.parametrize("phase", ["upcoming", "started"])
 @pytest.mark.parametrize("history", ["old_group", "all", "record_only", "none"])
-def test_group_corrections_preserve_attendance_history(scope, history):
+def test_group_corrections_preserve_attendance_history(phase, history):
     from fastapi import HTTPException
-    from db.models import AcademicSemester, AttendanceRecord, ClassSession, Enrolment, Programme, SemesterGroupMember
-    from domain.programme_groups import move_course_group, move_programme_group
+    from db.models import AcademicSemester, AttendanceRecord, ClassSession, Enrolment, Programme, SemesterGroup, SemesterGroupMember
+    from domain.programme_groups import place_student
 
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[t for t in Base.metadata.sorted_tables
@@ -1057,16 +1142,20 @@ def test_group_corrections_preserve_attendance_history(scope, history):
         db.add_all([programme, admin])
         db.flush()
         today = campus_now().date()
-        term = AcademicSemester(programme_id=programme.id, name="Active", start_date=today-timedelta(days=7),
-                                end_date=today+timedelta(days=7))
+        first_day = today + timedelta(days=1) if phase == "upcoming" else today - timedelta(days=7)
+        term = AcademicSemester(programme_id=programme.id, name="Term", start_date=first_day, end_date=first_day + timedelta(days=14),
+                                operational=None if phase == "upcoming" else True)
         student = Student(programme_id=programme.id, name="Student", student_code="ST000001")
         db.add_all([term, student])
         db.flush()
+        db.add_all([SemesterGroup(semester_id=term.id, class_group=group) for group in ("G6", "G7")])
+        db.add(SemesterGroupMember(semester_id=term.id, student_id=student.id, class_group="G6", source="manual"))
         courses = [Course(course_name=code, course_code=code, programme_id=programme.id, semester_id=term.id)
                    for code in ("A101", "B202")]
         db.add_all(courses)
         db.flush()
         enrolments = [Enrolment(student_id=student.id, course_id=c.id, class_group="G6") for c in courses]
+        # Legacy-shaped history (SQLite has no DB-6 trigger, so a session can exist whatever the phase).
         lesson = ClassSession(course_id=courses[1].id, class_group={"all": "All", "none": "G8"}.get(history, "G6"),
                               status="open" if history == "record_only" else "completed")
         db.add_all([*enrolments, lesson])
@@ -1074,21 +1163,18 @@ def test_group_corrections_preserve_attendance_history(scope, history):
         if history == "record_only":
             db.add(AttendanceRecord(student_id=student.id, session_id=lesson.id, status="present"))
         db.commit()
-        def move(preview):
-            if scope == "course":
-                return move_course_group(db, admin, enrolments[1].id, "G7", dry_run=preview)
-            return move_programme_group(db, admin, term.id, student.id, "G7", dry_run=preview)
 
-        for preview in (True, False):
-            if history == "none":
-                assert move(preview)["saved"] == (not preview)
-            else:
-                with pytest.raises(HTTPException) as error:
-                    move(preview)
-                assert error.value.status_code == 409 and "B202" in error.value.detail
-            db.expire_all()
-            changed = history == "none" and not preview
-            assert [e.class_group for e in enrolments] == [
-                "G7" if changed and scope == "semester" else "G6", "G7" if changed else "G6"]
-            assert db.query(SemesterGroupMember).count() == int(changed and scope == "semester")
+        changed = history == "none" and phase == "upcoming"
+        if changed:
+            assert place_student(db, admin, term.id, student.id, "G7")["saved"] is True
+        else:
+            with pytest.raises(HTTPException) as error:
+                place_student(db, admin, term.id, student.id, "G7")
+            assert error.value.status_code == 409
+            assert ("B202" if phase == "upcoming" else "started") in error.value.detail
+        db.expire_all()
+        assert [e.class_group for e in enrolments] == ["G7" if changed else "G6"] * 2
+        assert db.query(SemesterGroupMember).one().class_group == ("G7" if changed else "G6")
     engine.dispose()
+
+

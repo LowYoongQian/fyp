@@ -18,6 +18,7 @@ from domain.semesters import campus_date
 from utils.timeutil import campus_now, local_offset, utcnow
 
 logger = logging.getLogger(__name__)
+NEVER_RAN = "The semester never ran: its setup was not completed by its start date, so it has no teaching obligations"
 
 
 def _plan_details(db, course):
@@ -45,8 +46,12 @@ def _plan_details(db, course):
     issue = None
     if course.plan_recorded_from is None or course.plan_recorded_from > term.start_date:
         issue = "The course's semester binding could not establish historical coverage"
-    if not any(r.role == "Lecture" and r.effective_date <= term.start_date and
-               (r.until_date is None or term.start_date < r.until_date) for r in rules):
+    # Every class type is optional (V2 D-2): a Lecture rule ("All") live at the start covers every group, as before; a course
+    # without one needs a rule live at the start for each group it teaches.
+    scopes = {"All" if r.role == "Lecture" else r.class_group for r in rules}
+    at_start = {"All" if r.role == "Lecture" else r.class_group for r in rules if r.effective_date <= term.start_date and
+                (r.until_date is None or term.start_date < r.until_date)}
+    if not at_start or not ("All" in at_start or scopes <= at_start):
         issue = issue or "Timetable history does not establish a plan from the start of the semester"
     obligations = []
     try:
@@ -82,7 +87,10 @@ def get_plan(db, course, *, publish):
 def assess_course(db, course, enrolments, *, semester_ended, publish=False):
     obligations, plan_issue, latest, details = _plan_details(db, course)
     term = course.semester
-    sessions = db.query(ClassSession).filter_by(course_id=course.id).all() if term else []
+    if semester_ended and term is not None and term.operational is False:
+        # FAF-01 (D-1, P5): a semester frozen non-operational never ran, so configured classes are not outstanding teaching.
+        plan_issue = plan_issue or NEVER_RAN
+    sessions =db.query(ClassSession).filter_by(course_id=course.id).all() if term else []
     by_id = {row.id: row for row in sessions}
     planned = defaultdict(list)
     for row in obligations:

@@ -133,12 +133,12 @@ def check_factor_limit(factor):
         factor.failures, factor.blocked_until = 0, None
 
 
-def factor_failure(db, factor):
+def factor_failure(db, factor, detail='Incorrect or already used verification code.'):
     factor.failures += 1
     if factor.failures >= 5:
         factor.blocked_until = utcnow() + timedelta(minutes=15)
     db.commit()  # Persist limits even though the request returns an error.
-    raise HTTPException(400, 'Incorrect or already used verification code.')
+    raise HTTPException(400, detail)
 
 
 def verify_factor(db, factor, code, pending=False):

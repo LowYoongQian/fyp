@@ -102,6 +102,8 @@ const Map<String, String> zhPhrases = {
   'Cancel Class': '取消课程',
   'Cancel class': '取消课程',
   'Cancelled': '已取消',
+  'Replacement class': '补课',
+  'Timetable changes could not be loaded.': '无法加载课表变更。',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': '暂时无法开启通道。课程在上课前 1 小时开放（{v}:{v2}）。',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': '无法连接服务器。请确认后端正在运行且 API 地址正确。',
   'Cannot reach the server. Make sure the backend is running.': '无法连接服务器。请确认后端正在运行。',

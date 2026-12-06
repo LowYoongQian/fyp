@@ -102,6 +102,8 @@ const Map<String, String> koPhrases = {
   'Cancel Class': '수업 취소',
   'Cancel class': '수업 취소',
   'Cancelled': '취소됨',
+  'Replacement class': '보강 수업',
+  'Timetable changes could not be loaded.': '시간표 변경 사항을 불러오지 못했습니다.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': '아직 게이트를 열 수 없습니다. 수업 1시간 전에 열립니다({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': '서버에 연결할 수 없습니다. 백엔드가 실행 중이고 API 주소가 올바른지 확인하세요.',
   'Cannot reach the server. Make sure the backend is running.': '서버에 연결할 수 없습니다. 백엔드가 실행 중인지 확인하세요.',

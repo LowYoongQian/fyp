@@ -223,9 +223,14 @@ def test_registration_rechecks_a_competing_commit_after_inference(env, monkeypat
 
 
 def test_already_attended_is_distinct_and_self_test_preserves_existing_attendance(env, monkeypatch):
-    from db.models import Course, ClassSession, Enrolment
+    from db.models import AcademicSemester, Course, ClassSession, Enrolment, Programme
     with Session(env[0]) as db:
-        course = Course(course_code='QA-FACE', course_name='Synthetic')
+        # V2 fixture: a class exists only for a course of a running semester (DB-6).
+        programme = Programme(name='QA Face', code='QA-FACE-P'); db.add(programme); db.flush()
+        today = utcnow().date()
+        term = AcademicSemester(operational=True, programme_id=programme.id, name='QA Face term', start_date=today - timedelta(days=7),
+                                end_date=today + timedelta(days=60)); db.add(term); db.flush()
+        course = Course(course_code='QA-FACE', course_name='Synthetic', programme_id=programme.id, semester_id=term.id)
         db.add(course); db.flush()
         lesson = ClassSession(course_id=course.id, class_group='G1', is_open=True, status='open',
             scheduled_start=utcnow() - timedelta(minutes=5), scheduled_end=utcnow() + timedelta(minutes=50))

@@ -5,17 +5,20 @@ assigned to, a student the semesters of their enrolled courses and of their own 
 (Asia/Kuala_Lumpur, end date inclusive) can be opened; an upcoming or ended one stays in the list with its reason but its
 timetable is refused here, for every endpoint that serves one. Historical attendance, audit and course records are untouched.
 """
+from datetime import date, datetime, time, timedelta
+
 from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
-from db.models import AcademicSemester, ClassMeeting, Course, Enrolment, Lecturer, Programme, Student
+from db.models import AcademicSemester, ClassMeeting, ClassSession, Course, Enrolment, Lecturer, Programme, Student
 from domain import semesters
 from domain.semesters import semester_dict
 from utils.db_helpers import my_course_ids, require_own_profile
-from utils.timeutil import iso_utc, utcnow
+from utils.timeutil import iso_utc, local_offset, utcnow
 
 BLOCK_REASONS = {"upcoming": "This semester has not started.", "ended": "This semester has ended."}
+NOT_RUNNING = "This semester is not running: its setup was not completed by its start date."
 NOT_CURRENT = "This course is not in the current semester."
 
 
@@ -49,11 +52,23 @@ def view_state(semester) -> str:
 
 
 def schedule_viewable(course) -> bool:
-    """Whether this course's schedule may be shown anywhere: only while it belongs to a current semester.
+    """Whether this course's schedule may be shown anywhere: only while it belongs to a current semester that is running (D-1).
 
     A course attached to no semester has no schedule to show yet (it is not assigned one to pass this check), and a course of an
     upcoming or ended semester stays blocked. The course itself, its enrolments and its attendance history are never affected."""
-    return course is not None and bool(course.semester_id) and view_state(course.semester) == "current"
+    return course is not None and bool(course.semester_id) and view_state(course.semester) == "current" and course.semester.operational is True
+
+
+def open_state(user, semester) -> tuple[bool, str | None]:
+    """(may the caller open this semester's timetable, why not). Students and staff: only a current, running semester. An admin
+    also opens an upcoming semester (to edit its timetable) and one that started without running (read-only, R1)."""
+    state = view_state(semester)
+    running = semester.operational is True
+    if user.role == "admin" and (state == "upcoming" or not running):
+        return True, None
+    if state == "current" and not running:
+        return False, NOT_RUNNING
+    return state == "current", BLOCK_REASONS.get(state)
 
 
 def lecture_slot(course, meeting) -> dict:
@@ -86,13 +101,14 @@ def _authorized_query(db: Session, user):
     return query.filter(clause), ids
 
 
-def _row(semester, programme, courses: int, classes: int) -> dict:
+def _row(user, semester, programme, courses: int, classes: int) -> dict:
     state = view_state(semester)
+    can_view, reason = open_state(user, semester)
     # server_time lets the page use the server's clock instead of a device clock that may be wrong.
     return {**semester_dict(semester), "state": state, "server_time": iso_utc(utcnow()),
             "programme": {"code": programme.code, "name": programme.name} if programme else None,
             "course_count": courses, "class_count": classes,
-            "can_view": state == "current", "block_reason": BLOCK_REASONS.get(state)}
+            "can_view": can_view, "block_reason": reason, "editable": user.role == "admin" and state == "upcoming"}
 
 
 def scope_course(db: Session, user, programme_id, course_id):
@@ -132,14 +148,14 @@ def scope_timetable(db: Session, user, programme_id, course_id):
     return programme, None
 
 
-def _course_rows(db: Session, course) -> list[dict]:
+def _course_rows(db: Session, user, course) -> list[dict]:
     """The one semester a course belongs to (a course has at most one), with counts for THAT course only. None when it has no semester yet."""
     semester = course.semester if course.semester_id else None
     if semester is None or str(semester.programme_id) != str(course.programme_id):
         return []
     classes = db.query(func.count(ClassMeeting.id)).filter(ClassMeeting.course_id == course.id).scalar() or 0
     # The course rides along so the page can show and restore which course this timetable is for.
-    return [{**_row(semester, db.get(Programme, semester.programme_id), 1, classes), "course_id": str(course.id), "course_code": course.course_code, "course_name": course.course_name}]
+    return [{**_row(user, semester, db.get(Programme, semester.programme_id), 1, classes), "course_id": str(course.id), "course_code": course.course_code, "course_name": course.course_name}]
 
 
 def list_semesters(db: Session, user, course=None, programme=None) -> list[dict]:
@@ -151,7 +167,7 @@ def list_semesters(db: Session, user, course=None, programme=None) -> list[dict]
         if user.role != "admin":
             raise HTTPException(403, "Only an administrator can filter by programme and course.")
     if course is not None:
-        return _course_rows(db, course)
+        return _course_rows(db, user, course)
     query, ids = _authorized_query(db, user)
     if programme is not None:
         query = query.filter(AcademicSemester.programme_id == programme.id)
@@ -171,14 +187,15 @@ def list_semesters(db: Session, user, course=None, programme=None) -> list[dict]
         courses_in[semester_id] = courses_in.get(semester_id, 0) + 1
         classes_in[semester_id] = classes_in.get(semester_id, 0) + classes.get(course_id, 0)
     programmes = {p.id: p for p in db.query(Programme).filter(Programme.id.in_({s.programme_id for s in semesters}))}
-    rows = [_row(s, programmes.get(s.programme_id), courses_in.get(s.id, 0), classes_in.get(s.id, 0)) for s in semesters]
+    rows = [_row(user, s, programmes.get(s.programme_id), courses_in.get(s.id, 0), classes_in.get(s.id, 0)) for s in semesters]
     rows.sort(key=lambda r: r["start_date"])
     by_state = {state: [r for r in rows if r["state"] == state] for state in ("current", "upcoming", "ended")}
     return by_state["current"] + by_state["upcoming"] + by_state["ended"][::-1]  # Previous semesters newest first.
 
 
 def require_viewable_semester(db: Session, user, semester_id: str, course=None, programme=None) -> AcademicSemester:
-    """The semester, only if it is in the caller's scope AND current. 404 hides semesters outside the scope; 403 carries the reason.
+    """The semester, only if it is in the caller's scope AND may be opened (open_state). 404 hides semesters outside the scope;
+    403 carries the reason.
 
     With `course` (an admin's chosen course) the semester must be that course's own, and with `programme` it must be one of the
     programme's semesters, so a stale or mismatched id is 404."""
@@ -190,10 +207,67 @@ def require_viewable_semester(db: Session, user, semester_id: str, course=None, 
         semester = None
     if semester is None:
         raise HTTPException(404, "Semester not found")
-    state = view_state(semester)
-    if state != "current":
-        raise HTTPException(403, BLOCK_REASONS[state])
+    allowed, reason = open_state(user, semester)
+    if not allowed:
+        raise HTTPException(403, reason)
     return semester
+
+
+def week_changes(db: Session, user, week_start: date, semester_id: str | None) -> list[dict]:
+    from domain.session_sync import source_meeting_id
+
+    if user.role not in ("student", "lecturer"):
+        raise HTTPException(403, "Not authorized to view timetable changes")
+    if week_start.weekday() != 0 or not date.min < week_start <= date.max - timedelta(days=7):
+        raise HTTPException(422, "Choose a Monday in the Malaysia calendar")
+    if user.role == "lecturer" and semester_id is None:
+        raise HTTPException(422, "Choose a semester")
+    if semester_id is not None:
+        require_viewable_semester(db, user, semester_id)
+
+    offset = local_offset()
+    start = datetime.combine(week_start, time.min) - offset
+    end = start + timedelta(days=7)
+    today = semesters.campus_now().date()
+    query = (db.query(ClassSession, Course, AcademicSemester)
+             .join(Course, Course.id == ClassSession.course_id)
+             .join(AcademicSemester, AcademicSemester.id == Course.semester_id)
+             .filter(AcademicSemester.operational.is_(True),
+                     AcademicSemester.start_date <= today, AcademicSemester.end_date >= today,
+                     ClassSession.scheduled_start >= start, ClassSession.scheduled_start < end,
+                     ClassSession.scheduled_end.isnot(None),
+                     or_(ClassSession.status == "cancelled", ClassSession.replacement_for_session_id.isnot(None))))
+    if semester_id is not None:
+        query = query.filter(Course.semester_id == semester_id)
+    if user.role == "student":
+        student = require_own_profile(db, Student, user.id, "Student")
+        query = (query.join(Enrolment, Enrolment.course_id == Course.id)
+                 .filter(Enrolment.student_id == student.id,
+                         or_(ClassSession.class_group == "All", ClassSession.class_group == Enrolment.class_group)))
+    else:
+        lecturer = require_own_profile(db, Lecturer, user.id, "Lecturer")
+        query = query.filter(Course.id.in_(my_course_ids(db, lecturer.id)))
+
+    changes = []
+    meetings = {}
+    for lesson, course, term in query.order_by(ClassSession.scheduled_start, ClassSession.id):
+        if not held_in_semester(term, lesson.scheduled_start):
+            continue
+        meeting_id = source_meeting_id(db, lesson)
+        if meeting_id and meeting_id not in meetings:
+            meetings[meeting_id] = db.get(ClassMeeting, meeting_id)
+        meeting = meetings.get(meeting_id)
+        if user.role == "lecturer" and (meeting is None or meeting.lecturer_id != lecturer.id):
+            continue
+        changes.append({
+            "session_id": lesson.id, "meeting_id": meeting_id, "course_id": course.id,
+            "course_code": course.course_code, "course_name": course.course_name,
+            "role": meeting.role if meeting else None, "class_group": lesson.class_group,
+            "room": lesson.room, "semester": semester_dict(term), "status": lesson.status,
+            "start": iso_utc(lesson.scheduled_start), "end": iso_utc(lesson.scheduled_end),
+            "replaces_session_id": lesson.replacement_for_session_id,
+        })
+    return changes
 
 
 def semester_summary(db: Session, user, semester: AcademicSemester, course=None, programme=None) -> dict:
@@ -208,7 +282,7 @@ def meeting_semester(db: Session, user, meeting_id: str):
     course = meeting.course
     if user.role == "admin":
         # An admin opens a class from a notice inside that class's own course, so the page can restore its programme/course choice.
-        return next(iter(_course_rows(db, course)), None)
+        return next(iter(_course_rows(db, user, course)), None)
     return next((row for row in list_semesters(db, user) if row["id"] == course.semester_id and _course_in_scope(db, user, meeting.course_id)), None)
 
 

@@ -102,6 +102,8 @@ const Map<String, String> taPhrases = {
   'Cancel Class': 'வகுப்பை ரத்து செய்',
   'Cancel class': 'வகுப்பை ரத்து செய்',
   'Cancelled': 'ரத்து செய்யப்பட்டது',
+  'Replacement class': 'மாற்று வகுப்பு',
+  'Timetable changes could not be loaded.': 'கால அட்டவணை மாற்றங்களை ஏற்ற முடியவில்லை.',
   'Cannot open gate yet. Session opens 1 hour before class ({v}:{v2}).': 'இன்னும் வாயிலைத் திறக்க முடியாது. வகுப்புக்கு 1 மணிநேரம் முன் அமர்வு திறக்கும் ({v}:{v2}).',
   'Cannot reach the server. Make sure the backend is running and the API address is correct.': 'சேவையகத்தை அடைய முடியவில்லை. பின்தளம் இயங்குகிறதா, API முகவரி சரியானதா எனச் சரிபார்க்கவும்.',
   'Cannot reach the server. Make sure the backend is running.': 'சேவையகத்தை அடைய முடியவில்லை. பின்தளம் இயங்குகிறதா எனச் சரிபார்க்கவும்.',

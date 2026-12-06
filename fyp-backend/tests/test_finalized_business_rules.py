@@ -66,7 +66,7 @@ def world(verify_standalone_database):
         db.flush()
         today = campus_now().date()
         monday = today - timedelta(days=today.weekday())
-        term = AcademicSemester(programme_id=programme.id, name=f'FBR term {marker}', start_date=monday - timedelta(days=7),
+        term = AcademicSemester(operational=True, programme_id=programme.id, name=f'FBR term {marker}', start_date=monday - timedelta(days=7),
                                 end_date=monday + timedelta(days=27))
         db.add(term)
         db.flush()
@@ -906,3 +906,30 @@ def test_r3_replacement_check_in_uses_exact_class_and_preserves_verification(wor
     assert record(replacement_id, student_id) == 'present'
     assert record(weekly, student_id) is None
     assert client.post(f'/sessions/{replacement_id}/checkin-challenge', headers=headers).status_code == 400
+
+
+def test_fia01_analytics_counts_only_app_check_ins_as_verified(world, client):
+    """FIA-01: the Analytics "Check-in verification" chart must not present staff- or admin-recorded attendance as a
+    biometric check-in (staff overrides set the flags on the rows they create; admins choose them). Only the student's own
+    app check-in (method face+wifi, as in student history) is evidence; attendance credit and the rate are unchanged."""
+    from routers import analytics
+    client.app.include_router(analytics.router)
+    lecture, second = make_class(world, 'Lecture'), make_class(world, 'Lecture', start=utcnow() - timedelta(hours=6))
+    bea, ali = world['students']['Bea'][1], world['students']['Ali'][1]
+    with SessionLocal.begin() as db:
+        for session_id, student_id, wifi in ((lecture, bea, True), (second, bea, True), (second, ali, False)):
+            db.add(AttendanceRecord(session_id=session_id, student_id=student_id, status='present', method='face+wifi',
+                                    network_verified=wifi, liveness_passed=True, confidence_score=0.93, liveness_challenge_ms=1800))
+    # Staff creates a present for a student with no record (the reproduced FIA-01 case) ...
+    assert client.put(f'/sessions/attendance/{lecture}/{ali}', json={'status': 'present'}, headers=as_staff(world, 'Lee')).status_code == 200
+    # ... and an admin re-records a genuine check-in, keeping the default "verified" flags.
+    assert client.put(f'/admin/attendance/{second}/{bea}', params={'programme_id': world['programme'], 'course_id': world['courses'][0]},
+                      json={'status': 'present'}, headers=bearer(world['admin'])).status_code == 200
+    with SessionLocal() as db:
+        staff_row = db.query(AttendanceRecord).filter_by(session_id=lecture, student_id=ali).one()
+        assert staff_row.network_verified and staff_row.liveness_passed  # stored flags unchanged: no historical rewrite
+    reply = client.get('/analytics/overview', params={'course_id': world['courses'][0]}, headers=bearer(world['admin']))
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert {row['name']: row['count'] for row in body['verification']} == {'WiFi + Liveness': 1, 'WiFi verified': 0, 'Manual / other': 3}
+    assert body['summary']['average_attendance'] == 100.0 and body['summary']['completed_classes'] == 2

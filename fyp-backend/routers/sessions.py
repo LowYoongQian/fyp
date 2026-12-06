@@ -36,6 +36,7 @@ from domain.class_lifecycle import (
 from domain.medical_leave import apply_approved_medical_leave
 from domain.scheduler import (
     active_slot,
+    semester_running,
     schedule_versions,
     get_course_group_slots,
     lecture_meetings,
@@ -333,6 +334,10 @@ def open_session(body: SessionCreate, db: Session = Depends(get_db), current_use
     # clock is UTC on Railway — so this rejected every on-time open by 8 hours.
     now_local = campus_now()
     require_semester_date(db, course.id, now_local.date())
+    # D-1: a current semester that never became operational has no classes to open; say why (the caller already passed
+    # require_course_access, so the reason is not disclosed to anyone outside the course).
+    if course.semester is not None and course.semester.operational is not True:
+        raise HTTPException(status_code=400, detail=timetable_access.NOT_RUNNING)
     # Serialize opening against timetable edits and other opens for this course.
     db.query(ClassMeeting.id).filter(ClassMeeting.course_id == course.id).order_by(ClassMeeting.id).with_for_update().all()
     # Resolve the exact class, then open it under the same rule as a Today row. Opening one class never opens or blocks
@@ -366,8 +371,8 @@ def get_todays_classes(db: Session = Depends(get_db), current_user: User = Depen
     result = []
     for meeting, slot in slots:
         course = courses.get(meeting.course_id)
-        if not within_semester(course.semester if course and course.semester_id else None, today):
-            continue
+        if not semester_running(course) or not within_semester(course.semester, today):
+            continue   # D-1: only classes of an operational semester (this list reads class_meetings directly, not calculate_schedule)
         start, end = _scheduled_bounds(slot, today)
         if slot.get("effective_from") and start < slot["effective_from"]:
             continue
@@ -553,8 +558,11 @@ def arrange_replacement_class(id: str, body: ReplacementClassCreate,
     )
     db.add(replacement)
     db.flush()
+    # FCL-07: stored times are naive UTC; the message shows campus (Malaysia) time, with the end date when it crosses midnight.
+    start, end = body.scheduled_start + local_offset(), body.scheduled_end + local_offset()
+    until = f"{end:%H:%M}" if end.date() == start.date() else f"{end:%a %d %b %Y, %H:%M}"
     _notify_course_people(db, replacement, "replacement_class", f"{course.course_code} replacement class",
-                          f"Replacement class arranged in {body.room} from {body.scheduled_start} to {body.scheduled_end}.")
+                          f"Replacement class arranged in {body.room} on {start:%a %d %b %Y, %H:%M} to {until} (Malaysia time).")
     db.commit()
     db.refresh(replacement)
     _audit_class_action(db, current_user, "Arrange replacement class", replacement,

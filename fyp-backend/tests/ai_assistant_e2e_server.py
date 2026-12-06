@@ -51,7 +51,7 @@ with SessionLocal() as db:
         raise RuntimeError("The E2E fixture needs a new empty synthetic database")
     today = campus_now().date()
     programme = Programme(code="AIE2E", name="AI E2E"); db.add(programme); db.flush()
-    term = AcademicSemester(programme_id=programme.id, name="E2E Term", start_date=today - timedelta(days=30), end_date=today + timedelta(days=60))
+    term = AcademicSemester(operational=True, programme_id=programme.id, name="E2E Term", start_date=today - timedelta(days=30), end_date=today + timedelta(days=60))
     db.add(term); db.flush()
     cs101 = Course(course_code="CS101", course_name="Data Structures", semester_id=term.id); db.add(cs101); db.flush()
     staff = {}

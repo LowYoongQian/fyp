@@ -93,7 +93,7 @@ def test_first_lecture_on_semester_start_establishes_plan(migration_db):
         programme = Programme(name='Day one', code='DAY1')
         db.add(programme)
         db.flush()
-        term = AcademicSemester(programme_id=programme.id, name='New term', start_date=today,
+        term = AcademicSemester(operational=True, programme_id=programme.id, name='New term', start_date=today,
                                 end_date=today + timedelta(days=13))
         db.add(term)
         db.flush()
@@ -208,7 +208,7 @@ def offering(monkeypatch):
         db.flush()
         today = campus_now().date()
         monday = today - timedelta(days=today.weekday())
-        term = AcademicSemester(programme_id=programme.id, name="Synthetic term",
+        term = AcademicSemester(operational=True, programme_id=programme.id, name="Synthetic term",
                                 start_date=monday, end_date=monday + timedelta(days=27))
         db.add(term)
         db.flush()
@@ -258,7 +258,6 @@ def offering(monkeypatch):
         db.commit()
         data = dict(course=course.id, students=[s.id for s in students], teachers=[a.id for a, _ in staff],
                     meetings=[m.id for m in meetings], monday=monday, admin=admin.id)
-    monkeypatch.setattr(admin_academic, "sync_class_sessions", lambda **_: None)
     monkeypatch.setattr(sessions, "_notify_course_people", lambda *args: None)
     monkeypatch.setattr(sessions, "_audit_class_action", lambda *args: None)
     risk_service.process_risk_updates(limit=100)
@@ -445,9 +444,17 @@ def test_pending_revision_and_room_only_preserve_plan_history(offering, monkeypa
         meeting = db.get(ClassMeeting, offering['meetings'][1])
         if meeting.day == today.strftime('%A'):
             monkeypatch.setattr(admin_academic, 'campus_now', lambda: datetime.combine(today, time(6)))
-        admin_academic.update_timetable_slot(meeting.id, admin_academic.TimetableSlotUpdate(
-            day='Thursday', start='09:00', end='11:00', room=meeting.room,
-        ), db, db.get(User, offering['admin']))
+        with pytest.raises(HTTPException) as locked:        # V2 (§6): a started semester's timetable is locked for admins
+            admin_academic.update_timetable_slot(meeting.id, admin_academic.TimetableSlotUpdate(
+                day='Thursday', start='09:00', end='11:00', room=meeting.room,
+            ), db, db.get(User, offering['admin']))
+        assert locked.value.status_code == 409
+        db.rollback()
+        assert (db.get(ClassMeeting, meeting.id).day, db.get(ClassMeeting, meeting.id).start) == ('Tuesday', meeting.start)
+        # A revision can still reach the plan engine outside the app (legacy rows, a database repair); its history must hold, so the
+        # same change is written directly and versioned by the teaching_rule_changed trigger from next teaching week.
+        db.query(ClassMeeting).filter_by(id=meeting.id).update({'day': 'Thursday', 'start': '09:00', 'end': '11:00'})
+        db.commit()
         assert [slot['day'] for slot in calculate_schedule(db, course_id=course.id, on_date=today).values() if slot['class_group'] == 'G1'] == ['Tuesday']
         assert [slot['day'] for slot in calculate_schedule(db, course_id=course.id, on_date=next_monday).values() if slot['class_group'] == 'G1'] == ['Thursday']
     risk_service.process_risk_updates(limit=100)
@@ -483,8 +490,9 @@ def test_new_tutor_scope_starts_with_first_effective_slot(offering, monkeypatch)
         tutor = Lecturer(user_id=user.id, name='Future tutor', staff_id=f'T{uuid4().int % 1000000:06d}')
         db.add(tutor)
         db.flush()
+        # One class per course, type and group (DB-3): Tutorial G1 is taken, so the new teacher takes the free Practical G1.
         meeting = ClassMeeting(course_id=offering['course'], meeting_key=str(uuid4()), day='Friday',
-                               start='13:00', end='14:00', room='QA', lecturer_id=tutor.id, role='Tutor', class_group='G1')
+                               start='13:00', end='14:00', room='QA', lecturer_id=tutor.id, role='Practical', class_group='G1')
         db.add(meeting)
         db.flush()
         assert not risk_access.scoped_enrolments(db, user).all()
@@ -495,48 +503,66 @@ def test_new_tutor_scope_starts_with_first_effective_slot(offering, monkeypatch)
 
 
 def test_unassigning_tutor_preserves_current_week_obligation(offering, monkeypatch):
+    """V2 (§6): a running semester's teaching is locked, so the tutor cannot be unassigned; this week and every later week
+    keep the tutorial and its teacher (before V2 only this week's obligation survived an unassignment)."""
+    from domain import academic_setup
     from domain.risk_access import scoped_enrolments
     from routers import students
 
-    with SessionLocal.begin() as db:
+    with SessionLocal() as db:
         course = db.get(Course, offering['course'])
         tutor = db.get(User, offering['teachers'][1])
         assignment = db.query(CourseStaffAssignment).filter_by(course_id=course.id, role='Tutor').one()
         meeting = db.get(ClassMeeting, offering['meetings'][1])
-        meeting.assignment_id = assignment.id
-        db.flush()
-        admin_academic._remove_role(db, db.get(User, offering['admin']), assignment)
-        db.flush()
-        assert scoped_enrolments(db, tutor).count() == 0
+        meeting.assignment_id = assignment.id   # a class made in V2 setup is linked to its staff row
+        db.commit()
+        scope = scoped_enrolments(db, tutor).count()
+        assert scope > 0
+        with pytest.raises(HTTPException) as refused:
+            academic_setup.set_class_teacher(db, db.get(User, offering['admin']), course.semester_id, course.id, 'Tutor',
+                                             meeting.class_group, None)
+        assert refused.value.status_code == 409
+        db.rollback()
+        assert db.query(CourseStaffAssignment).filter_by(course_id=course.id, role='Tutor').count() == 1
+        assert scoped_enrolments(db, tutor).count() == scope
         today = campus_now().date()
         def groups(day):
             return {s['class_group'] for s in calculate_schedule(db, course_id=course.id, on_date=day).values()}
         assert 'G1' in groups(today)
-        assert 'G1' not in groups(next_teaching_week(today))
+        assert 'G1' in groups(next_teaching_week(today))
         monkeypatch.setattr(students, 'sync_class_sessions', lambda: None)
         student = db.get(Student, offering['students'][0])
         user = db.get(User, student.user_id)
-        schedule = students.get_my_courses(None, db, user, today)
-        assert any(row['meeting_id'] == meeting.id and row['lecturer_name'] == 'TBA' for row in schedule)
-        future = students.get_my_courses(None, db, user, next_teaching_week(today))
-        assert all(row['meeting_id'] != meeting.id for row in future)
+        for day in (today, next_teaching_week(today)):
+            schedule = students.get_my_courses(None, db, user, day)
+            assert any(row['meeting_id'] == meeting.id and row['lecturer_name'] == assignment.lecturer.name for row in schedule)
 
 
 def test_retiring_timetable_slot_keeps_this_week_and_dated_session(offering):
+    """V2 (§6/§7): a running semester's class cannot be cleared; it keeps its dated session, this week and every later week."""
     today = campus_now().date()
     with SessionLocal() as db:
         lesson = add_lesson(db, offering, status='cancelled')
         course_id, original_id = lesson.course_id, lesson.id
         meeting_id = lesson.meeting_id
         db.commit()
-        admin_academic.delete_timetable_slot(meeting_id, db, db.get(User, offering['admin']))
+        with pytest.raises(HTTPException) as locked:
+            admin_academic.delete_timetable_slot(meeting_id, db, db.get(User, offering['admin']))
+        assert locked.value.status_code == 409
+        db.rollback()
+        assert db.get(ClassMeeting, meeting_id).retire_on is None
         assert db.get(ClassSession, original_id).meeting_id == meeting_id
-        assert any(slot['meeting_id'] == meeting_id for slot in calculate_schedule(db, course_id=course_id, on_date=today).values())
-        assert all(slot['meeting_id'] != meeting_id for slot in calculate_schedule(db, course_id=course_id,
-                   on_date=next_teaching_week(today)).values())
+        for day in (today, next_teaching_week(today)):
+            assert any(slot['meeting_id'] == meeting_id for slot in calculate_schedule(db, course_id=course_id, on_date=day).values())
         obligations, issue = risk_service.get_plan(db, db.get(Course, course_id), publish=False)
         assert issue is None
-        assert [row.day for row in obligations if row.meeting_id == meeting_id] == [offering['monday']]
+        # Every week's obligation of this class, once each, from its first Monday in the term to the inclusive end (QA gap note).
+        term = db.get(Course, course_id).semester
+        first = max(term.start_date, offering['monday'])
+        first += timedelta(days=-first.weekday() % 7)
+        weeks = [first + timedelta(weeks=n) for n in range((term.end_date - first).days // 7 + 1)]
+        assert offering['monday'] in weeks and len(weeks) > 1
+        assert [row.day for row in obligations if row.meeting_id == meeting_id] == weeks
 
 
 def test_worker_recovers_after_failure_and_marks_anomalous_lineage(offering, monkeypatch):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import islice
 from typing import Any, Callable
 
 from sqlalchemy import func, or_
@@ -16,7 +17,8 @@ from sqlalchemy.orm import Session
 from db.models import AttendanceRecord, ClassSession, Course, Enrolment, Lecturer, RiskScore, Student
 from domain.ai_assistant import MAX_ROWS, RateRow, Used, enrolment_rates, match_course, passes, pooled_rate
 from domain.attendance import CREDITED_STATUSES, attendance_status
-from domain.risk_access import risk_course_ids, teaching_assignments, teaching_group_filter, teaching_session_filter
+from domain.risk_access import (responsible_for_class, risk_course_ids, teaching_assignments, teaching_group_filter,
+                                teaching_session_filter)
 from utils.timeutil import campus_now, local_offset, utcnow
 
 NOT_FOUND_COURSE = "I could not find that course in your current courses."
@@ -515,7 +517,14 @@ def class_schedule(ctx: Ctx, plan) -> Answer:
     else:
         label = "most recent"
         query = query.filter(ClassSession.status.in_(["completed", "needs_attention", "cancelled"]), _held() < utcnow())
-    rows = query.order_by(_held().asc() if upcoming else _held().desc(), ClassSession.id.asc()).limit(MAX_ROWS if plan.date_scope else 10).all()
+    query = query.order_by(_held().asc() if upcoming else _held().desc(), ClassSession.id.asc())
+    limit = MAX_ROWS if plan.date_scope else 10
+    if course is None and group is None:
+        # Personal timetables use class responsibility. Named courses or groups retain D6 read access.
+        responsible_rows = (row for row in query if responsible_for_class(ctx.db, ctx.scope.lecturer.id, row[0]))
+        rows = list(islice(responsible_rows, limit))
+    else:
+        rows = query.limit(limit).all()
     ctx.note(f"Read {_plural(len(rows), 'class', 'classes')} ({label})")
     answer = Answer("", used=used)
     answer.cover(ctx.scope, courses, group)

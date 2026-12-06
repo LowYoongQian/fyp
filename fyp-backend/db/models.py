@@ -1,7 +1,7 @@
 import uuid
 from sqlalchemy import (
     Column, Integer, String, Boolean, Float, JSON,
-    ForeignKey, Date, DateTime, LargeBinary, Text, func, UniqueConstraint,
+    ForeignKey, ForeignKeyConstraint, Date, DateTime, LargeBinary, Text, func, UniqueConstraint,
     CheckConstraint, Index, text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -185,6 +185,9 @@ class AcademicSemester(Base):
     name = Column(String(255), nullable=False)
     start_date = Column(Date, nullable=False)
     end_date = Column(Date, nullable=False)
+    # Readiness frozen at the start date (D-1): TRUE runs, FALSE never runs, NULL = not started or not yet evaluated (fails closed).
+    # A BEFORE INSERT trigger on class_sessions (migration a3d5f7b9c1e2) refuses a class of a semester that is not TRUE.
+    operational = Column(Boolean, nullable=True)
 
 
 class Student(Base):
@@ -252,6 +255,9 @@ class CourseStaffAssignment(Base):
 # Class meetings table
 class ClassMeeting(Base):
     __tablename__ = "class_meetings"
+    # One active Lecture per course, one active Tutorial/Practical per course + group (AC-09).
+    __table_args__ = (Index("uq_class_meetings_class", "course_id", "role", text("COALESCE(class_group, '')"), unique=True,
+                            postgresql_where=text("retire_on IS NULL")),)
     id            = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     meeting_key   = Column(String, unique=True, nullable=False, index=True)
     course_id     = Column(UUID(as_uuid=False), ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -275,12 +281,24 @@ class ClassMeeting(Base):
     course        = relationship("Course")
     lecturer      = relationship("Lecturer")
 
-# A student's tutorial group for one programme semester (rollover carries it forward; new course enrolments default to it).
-# Course enrolments keep their own class_group, so one course can differ from the programme group without losing either.
+# A semester's groups (G1, G2, ...). A group exists before and without members, carries teaching, and is deleted only when empty.
+class SemesterGroup(Base):
+    __tablename__ = "semester_groups"
+    __table_args__ = (UniqueConstraint("semester_id", "class_group", name="uq_semester_groups_name"),)
+    id          = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()))
+    semester_id = Column(UUID(as_uuid=False), ForeignKey("academic_semesters.id", ondelete="CASCADE"), nullable=False)
+    class_group = Column(String(16), nullable=False)
+    created_at  = Column(DateTime, nullable=False, default=utcnow, server_default=func.now())
+
+
+# A student's group for one programme semester. Their enrolment in every course of the semester carries the same group
+# (domain/programme_groups.sync_enrolments keeps the two in step).
 class SemesterGroupMember(Base):
     __tablename__ = "semester_group_members"
     __table_args__ = (
         UniqueConstraint("semester_id", "student_id", name="uq_semester_group_student"),
+        ForeignKeyConstraint(["semester_id", "class_group"], ["semester_groups.semester_id", "semester_groups.class_group"],
+                             name="fk_semester_group_members_group"),
         CheckConstraint("source IN ('manual', 'rollover')", name="ck_semester_group_source"),
         Index("ix_semester_group_members_group", "semester_id", "class_group"),
         Index("ix_semester_group_members_student", "student_id"),
@@ -296,6 +314,7 @@ class SemesterGroupMember(Base):
 # Course enrolment table
 class Enrolment(Base):
     __tablename__ = "enrolments"
+    __table_args__ = (UniqueConstraint("student_id", "course_id", name="uq_enrolment_student_course"),)
     id          = Column(UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     student_id  = Column(UUID(as_uuid=False), ForeignKey("students.id"), index=True)
     course_id   = Column(UUID(as_uuid=False), ForeignKey("courses.id"), index=True)
