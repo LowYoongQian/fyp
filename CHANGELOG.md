@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.16
+
+- The student timetable on Android shows the selected week's changes: a cancelled class is marked as cancelled and a replacement class appears on its own date and time.
+- The new timetable labels are available in every supported app language.
+
 ## v0.1.15
 
 - Students can check in to the exact class shown on Android, including an active replacement while another class is still waiting to start.
