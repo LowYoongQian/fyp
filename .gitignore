@@ -121,6 +121,7 @@ opencode.json
 /docs
 /scripts
 /tests
+/.playwright-mcp
 
 # Default-ignore local backend test content; exact formal sources are allowed below.
 /fyp-backend/tests/*
